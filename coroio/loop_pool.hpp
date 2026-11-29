@@ -1,5 +1,7 @@
 #pragma once
 
+#ifndef _WIN32
+
 #include "loop_thread.hpp"
 
 namespace NNet {
@@ -35,3 +37,5 @@ private:
 };
 
 } // namespace NNet
+
+#endif // _WIN32
