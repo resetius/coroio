@@ -2,6 +2,8 @@
 
 #include <coroio/notifier.hpp>
 #include <coroio/loop.hpp>
+#include <coroio/mpsc_queue.hpp>
+#include <coroio/corochain.hpp>
 
 #include <cassert>
 #include <exception>
@@ -10,6 +12,14 @@
 #include <utility>
 
 namespace NNet {
+
+struct TLazyTaskHolder : TMpscQueueNode<TLazyTaskHolder> {
+    TLazyTaskHolder(TFuture<void, TLazyDetachedPolicy>&& task)
+        : Task(std::move(task))
+    { }
+
+    TFuture<void, TLazyDetachedPolicy> Task;
+};
 
 #ifndef _WIN32
 
@@ -60,7 +70,9 @@ public:
 
     TLoopThread()
         : StopNotifier_(Loop_.Poller())
+        , TaskNotifier_(Loop_.Poller())
         , Stopper_(WaitStop())
+        , TaskWaiter_(WaitTask())
     { }
 
     TLoopThread(const TLoopThread&) = delete;
@@ -130,6 +142,11 @@ public:
         }
     }
 
+    void Submit(TFuture<void, TLazyDetachedPolicy>&& task) {
+        TaskQueue_.Push(std::make_unique<TLazyTaskHolder>(std::move(task)));
+        TaskNotifier_.Notify();
+    }
+
 private:
     // TLoop::Stop() is not thread-safe, so the request comes through the notifier
     // and the loop thread stops its own loop.
@@ -138,9 +155,21 @@ private:
         Loop_.Stop();
     }
 
+    TFuture<void> WaitTask() {
+        while (true) {
+            co_await TaskNotifier_.Wait();
+            while (auto holder = TaskQueue_.Pop()) {
+                std::move(holder->Task).Start(&Loop_.Poller());
+            }
+        }
+    }
+
     TLoop<TPoller> Loop_;
     TNotifier<TPoller> StopNotifier_;
+    TNotifier<TPoller> TaskNotifier_;
     TFuture<void> Stopper_;
+    TFuture<void> TaskWaiter_;
+    TMpscQueue<TLazyTaskHolder> TaskQueue_;
     std::exception_ptr Error_;
     std::thread Thread_;
 };

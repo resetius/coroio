@@ -567,6 +567,7 @@ public:
                     return std::unexpected(err);
                 }
 #if !defined(SOCK_CLOEXEC) && !defined(_WIN32)
+                // TODO: code duplicated in TSocketBase::Setup()
                 if (fcntl(clientfd, F_SETFD, FD_CLOEXEC) < 0) {
                     auto err = errno;
                     ::close(clientfd);
@@ -610,6 +611,11 @@ public:
      * (not a TCP socket, or a connection already reset by the peer).
      */
     bool SetNoDelay();
+
+
+    void Reassign(TPollerBase* poller) {
+        Poller_ = poller;
+    }
 
 protected:
     std::optional<TAddress> LocalAddr_;
@@ -910,6 +916,11 @@ public:
     /// The WriteSomeYield and ReadSomeYield variants behave similarly to WriteSome/ReadSome.
     auto ReadSomeYield(void* buf, size_t size) {
         return ReadSome(buf, size);
+    }
+
+    // TODO: implement for TFileHandle
+    void Reassign(T* poller) {
+        Poller_ = poller;
     }
 
 private:
