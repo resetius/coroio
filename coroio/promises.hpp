@@ -1,4 +1,5 @@
 #pragma once
+#include <cassert>
 #include <coroutine>
 
 namespace NNet {
@@ -34,6 +35,27 @@ struct TVoidPromise
     std::suspend_never final_suspend() noexcept { return {}; }
     void return_void() {}
     void unhandled_exception() {}
+};
+
+template<typename PollerType>
+struct TCurrentPoller {
+    PollerType* Poller = nullptr;
+
+    bool await_ready() const noexcept {
+        return false;
+    }
+
+    template<typename TPromise>
+        requires requires(TPromise& promise) { static_cast<PollerType*>(promise.Poller); }
+    bool await_suspend(std::coroutine_handle<TPromise> handle) noexcept {
+        Poller = static_cast<PollerType*>(handle.promise().Poller);
+        return false;
+    }
+
+    PollerType& await_resume() const noexcept {
+        assert(Poller);
+        return *Poller;
+    }
 };
 
 struct TVoidSuspendedPromise;

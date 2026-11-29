@@ -69,7 +69,9 @@ namespace NNet {
 
 template<typename T> struct TFinalAwaiter;
 
-template<typename T> struct TFuture;
+struct TEagerFuturePolicy {};
+
+template<typename T, typename TPolicy = TEagerFuturePolicy> struct TFuture;
 
 /**
  * @brief Base promise type for coroutines.
@@ -182,7 +184,7 @@ template<> struct TFuture<void>;
  * @tparam T The type of the result.
  */
 template<typename T>
-struct TFuture : public TFutureBase<T> {
+struct TFuture<T, TEagerFuturePolicy> : public TFutureBase<T> {
     T await_resume() {
         auto& errorOr = *this->Coro.promise().ErrorOr;
         if (errorOr.has_value()) {
@@ -267,6 +269,56 @@ struct TFuture<void> : public TFutureBase<void> {
         co_await prev;
         co_return func();
     }
+};
+
+struct TLazyDetachedPolicy {
+    void* Poller = nullptr;
+
+    std::suspend_always initial_suspend() noexcept { return {}; }
+    std::suspend_never final_suspend() noexcept { return {}; }
+};
+
+/**
+ * Owns a suspended task until Start() transfers ownership to the coroutine.
+ * After starting, the coroutine destroys its own frame on completion.
+ */
+template<>
+struct TFuture<void, TLazyDetachedPolicy> {
+    struct promise_type;
+    using THandle = std::coroutine_handle<promise_type>;
+
+    struct promise_type : TLazyDetachedPolicy {
+        TFuture get_return_object() noexcept {
+            return TFuture(THandle::from_promise(*this));
+        }
+
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+
+    TFuture(TFuture&& other) noexcept
+        : Coro_(std::exchange(other.Coro_, nullptr))
+    { }
+
+    ~TFuture() {
+        if (Coro_) {
+            Coro_.destroy();
+        }
+    }
+
+    void Start(void* poller) && {
+        assert(Coro_);
+        auto coro = std::exchange(Coro_, nullptr);
+        coro.promise().Poller = poller;
+        coro.resume();
+    }
+
+private:
+    explicit TFuture(THandle coro) noexcept
+        : Coro_(coro)
+    { }
+
+    THandle Coro_;
 };
 
 template<typename T>
