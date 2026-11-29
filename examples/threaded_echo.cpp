@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 #include <iomanip>
@@ -11,7 +12,6 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <syncstream>
 #include <thread>
 #include <vector>
 
@@ -39,7 +39,7 @@ TFuture<void> Echo(TClientSocket& socket) {
             co_await writer.Write(buffer, n);
         }
     } catch (const std::exception& e) {
-        std::osyncstream(std::cerr) << "Echo: " << e.what() << '\n';
+        std::fprintf(stderr, "Echo: %s\n", e.what());
     }
 }
 
@@ -118,7 +118,7 @@ TVoidTask Client(TPoller& poller, TAddress address, uint64_t& requests) {
             }
         }
     } catch (const std::exception& e) {
-        std::osyncstream(std::cerr) << "Client: " << e.what() << '\n';
+        std::fprintf(stderr, "Client: %s\n", e.what());
         std::exit(EXIT_FAILURE);
     }
 }
