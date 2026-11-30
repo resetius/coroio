@@ -1,15 +1,18 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <coroutine>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <coroio/all.hpp>
+#include <coroio/grow_mailbox.hpp>
 #include <coroio/loop_thread.hpp>
-#include <coroio/mpsc_queue.hpp>
 
 #include "testlib.h"
 
@@ -17,11 +20,20 @@ using namespace NNet;
 
 namespace {
 
-struct TItem : TMpscQueueNode<TItem> {
+// Counts the live copies, so a test sees what the mailbox destroys
+struct TItem {
     TItem(int producer, int seq, std::atomic<int>& live)
         : Producer(producer)
         , Seq(seq)
         , Live(live)
+    {
+        Live.fetch_add(1);
+    }
+
+    TItem(TItem&& other) noexcept
+        : Producer(other.Producer)
+        , Seq(other.Seq)
+        , Live(other.Live)
     {
         Live.fetch_add(1);
     }
@@ -48,76 +60,243 @@ bool WaitFor(TPredicate predicate) {
     return true;
 }
 
+uint64_t Tag(int producer, int seq) {
+    return (static_cast<uint64_t>(producer) << 32) | static_cast<uint32_t>(seq);
+}
+
+// Checks the order of each producer's values on the consumer side
+struct TOrderCheck {
+    explicit TOrderCheck(int producers)
+        : Next(producers, 0)
+    { }
+
+    void Take(int producer, int seq) {
+        Ordered = Ordered && seq == Next[producer];
+        Next[producer] = seq + 1;
+        ++Total;
+    }
+
+    void Take(uint64_t tag) {
+        Take(static_cast<int>(tag >> 32), static_cast<int>(tag & 0xffffffffu));
+    }
+
+    std::vector<int> Next;
+    int Total = 0;
+    bool Ordered = true;
+};
+
+using TRing = NDetail::TMpscRing<uint64_t>;
+
 } // namespace
 
-void test_mpsc_queue_single_producer_order() {
+// A full ring refuses a push, a closed ring refuses every push, and the ring is finished
+// once the values pushed before the close are popped
+void test_mpsc_ring_full_and_closed() {
+    TRing ring(4);
+    for (uint64_t i = 0; i < 4; ++i) {
+        ASSERT_TRUE(ring.TryPush(i) == TRing::EPush::Ok);
+    }
+    uint64_t value = 4;
+    ASSERT_TRUE(ring.TryPush(value) == TRing::EPush::Full);
+    ASSERT_EQ(*ring.TryPop(), 0u);
+    // The freed cell takes the position one lap ahead
+    ASSERT_TRUE(ring.TryPush(value) == TRing::EPush::Ok);
+    ring.Close();
+    value = 5;
+    ASSERT_TRUE(ring.TryPush(value) == TRing::EPush::Closed);
+    for (uint64_t i = 1; i < 5; ++i) {
+        ASSERT_FALSE(ring.Finished());
+        ASSERT_EQ(*ring.TryPop(), i);
+    }
+    ASSERT_TRUE(ring.Finished());
+    ASSERT_FALSE(ring.TryPop().has_value());
+}
+
+// A refused push leaves the value with the caller
+void test_mpsc_ring_keeps_refused_value() {
+    NDetail::TMpscRing<std::unique_ptr<int>> ring(2);
+    for (int i = 0; i < 2; ++i) {
+        auto value = std::make_unique<int>(i);
+        ASSERT_TRUE(ring.TryPush(value) == NDetail::TMpscRing<std::unique_ptr<int>>::EPush::Ok);
+        ASSERT_TRUE(value == nullptr);
+    }
+    auto value = std::make_unique<int>(2);
+    ASSERT_TRUE(ring.TryPush(value) == NDetail::TMpscRing<std::unique_ptr<int>>::EPush::Full);
+    ring.Close();
+    ASSERT_TRUE(ring.TryPush(value) == NDetail::TMpscRing<std::unique_ptr<int>>::EPush::Closed);
+    ASSERT_EQ(*value, 2);
+}
+
+// Producers retry a full ring of two cells, so every push meets the consumer at the wrap
+void test_mpsc_ring_wraparound_race() {
+    constexpr int producerCount = 3;
+    constexpr int perProducer = 30000;
+    TRing ring(2);
+    std::vector<std::thread> producers;
+    for (int p = 0; p < producerCount; ++p) {
+        producers.emplace_back([&, p] {
+            for (int i = 0; i < perProducer; ++i) {
+                uint64_t value = Tag(p, i);
+                while (ring.TryPush(value) != TRing::EPush::Ok) {
+                    std::this_thread::yield();
+                }
+            }
+        });
+    }
+    TOrderCheck check(producerCount);
+    const bool complete = WaitFor([&] {
+        while (auto value = ring.TryPop()) {
+            check.Take(*value);
+        }
+        return check.Total == producerCount * perProducer;
+    });
+    for (auto& producer : producers) {
+        producer.join();
+    }
+    ASSERT_TRUE(complete);
+    ASSERT_TRUE(check.Ordered);
+    ASSERT_FALSE(ring.TryPop().has_value());
+}
+
+// Producers push until another thread closes the ring. The consumer gets every value
+// whose push succeeded, in order, and sees the ring finished only after the last one.
+void test_mpsc_ring_close_race() {
+    constexpr int producerCount = 3;
+    for (int iteration = 0; iteration < 200; ++iteration) {
+        TRing ring(64);
+        std::atomic<bool> start = false;
+        std::vector<int> pushed(producerCount, 0);
+        std::vector<std::thread> threads;
+        for (int p = 0; p < producerCount; ++p) {
+            threads.emplace_back([&, p] {
+                while (!start.load()) {
+                    std::this_thread::yield();
+                }
+                for (int i = 0;; ) {
+                    uint64_t value = Tag(p, i);
+                    const auto result = ring.TryPush(value);
+                    if (result == TRing::EPush::Closed) {
+                        break;
+                    }
+                    if (result == TRing::EPush::Ok) {
+                        pushed[p] = ++i;
+                    }
+                }
+            });
+        }
+        threads.emplace_back([&] {
+            while (!start.load()) {
+                std::this_thread::yield();
+            }
+            for (int i = 0; i < iteration * 10; ++i) {
+                std::this_thread::yield();
+            }
+            ring.Close();
+        });
+        TOrderCheck check(producerCount);
+        start.store(true);
+        const bool finished = WaitFor([&] {
+            while (auto value = ring.TryPop()) {
+                check.Take(*value);
+            }
+            return ring.Finished();
+        });
+        for (auto& thread : threads) {
+            thread.join();
+        }
+        ASSERT_TRUE(finished);
+        ASSERT_TRUE(check.Ordered);
+        ASSERT_FALSE(ring.TryPop().has_value());
+        ASSERT_TRUE(check.Next == pushed);
+    }
+}
+
+void test_grow_mailbox_single_producer_order() {
     std::atomic<int> live = 0;
-    TMpscQueue<TItem> queue;
-    ASSERT_TRUE(queue.Pop() == nullptr);
+    TGrowMailbox<TItem> mailbox(2);
+    ASSERT_FALSE(mailbox.Pop().has_value());
 
     int pushed = 0;
     int popped = 0;
-    // Pops fall both inside a taken batch and at its end
-    for (int round = 0; round < 100; ++round) {
+    // Pops fall at the wrap of a ring, at its close and in the next ring
+    for (int round = 0; round < 200; ++round) {
         for (int i = 0; i < 1 + round % 7; ++i) {
-            queue.Push(std::make_unique<TItem>(0, pushed++, live));
+            mailbox.Push(TItem(0, pushed++, live));
         }
         for (int i = 0; i < 1 + round % 5; ++i) {
-            auto item = queue.Pop();
+            auto item = mailbox.Pop();
             if (!item) {
                 ASSERT_EQ(popped, pushed);
                 break;
             }
             ASSERT_EQ(item->Seq, popped++);
-            ASSERT_TRUE(item->Next == nullptr);
         }
     }
-    while (auto item = queue.Pop()) {
+    while (auto item = mailbox.Pop()) {
         ASSERT_EQ(item->Seq, popped++);
     }
     ASSERT_EQ(popped, pushed);
     ASSERT_EQ(live.load(), 0);
 }
 
-// Push returns true exactly when the consumer has taken everything pushed before
-void test_mpsc_queue_reports_empty() {
+// A mailbox that keeps up stays in its first ring; a backlog opens larger ones
+void test_grow_mailbox_grows() {
     std::atomic<int> live = 0;
-    TMpscQueue<TItem> queue;
-    ASSERT_TRUE(queue.Push(std::make_unique<TItem>(0, 0, live)));
-    ASSERT_FALSE(queue.Push(std::make_unique<TItem>(0, 1, live)));
-    // The consumer takes both at the first Pop, so the shared part is empty again
-    ASSERT_EQ(queue.Pop()->Seq, 0);
-    ASSERT_TRUE(queue.Push(std::make_unique<TItem>(0, 2, live)));
-    ASSERT_FALSE(queue.Push(std::make_unique<TItem>(0, 3, live)));
-    for (int seq = 1; seq < 4; ++seq) {
-        ASSERT_EQ(queue.Pop()->Seq, seq);
+    TGrowMailbox<TItem> mailbox(2);
+    int seq = 0;
+    for (int i = 0; i < 10000; ++i) {
+        mailbox.Push(TItem(0, seq, live));
+        mailbox.Push(TItem(0, seq + 1, live));
+        ASSERT_EQ(mailbox.Pop()->Seq, seq);
+        ASSERT_EQ(mailbox.Pop()->Seq, seq + 1);
+        seq += 2;
     }
-    ASSERT_TRUE(queue.Pop() == nullptr);
-    ASSERT_TRUE(queue.Push(std::make_unique<TItem>(0, 4, live)));
+    ASSERT_EQ(mailbox.Capacity(), 2u);
+
+    // The rings of 2, 4, ..., 4096 hold 8190 values, the ring of 8192 the rest
+    constexpr int backlog = 10000;
+    for (int i = 0; i < backlog; ++i) {
+        mailbox.Push(TItem(0, seq + i, live));
+    }
+    ASSERT_EQ(live.load(), backlog);
+    ASSERT_EQ(mailbox.Capacity(), 8192u);
+    for (int i = 0; i < backlog; ++i) {
+        ASSERT_EQ(mailbox.Pop()->Seq, seq + i);
+    }
+    ASSERT_FALSE(mailbox.Pop().has_value());
+    seq += backlog;
+
+    // The largest ring stays the open one
+    for (int i = 0; i < 20000; ++i) {
+        mailbox.Push(TItem(0, seq, live));
+        ASSERT_EQ(mailbox.Pop()->Seq, seq++);
+    }
+    ASSERT_EQ(mailbox.Capacity(), 8192u);
+    ASSERT_EQ(live.load(), 0);
 }
 
-void test_mpsc_queue_deletes_unpopped() {
+void test_grow_mailbox_destroys_unpopped() {
     std::atomic<int> live = 0;
     {
-        TMpscQueue<TItem> queue;
+        TGrowMailbox<TItem> mailbox(2);
+        // Rings of 2, 4 and 8: the consumer drains the first and stops in the second
         for (int i = 0; i < 10; ++i) {
-            queue.Push(std::make_unique<TItem>(0, i, live));
+            mailbox.Push(TItem(0, i, live));
         }
-        // Nine items stay on the consumer side, five more on the shared side
-        ASSERT_EQ(queue.Pop()->Seq, 0);
-        for (int i = 10; i < 15; ++i) {
-            queue.Push(std::make_unique<TItem>(0, i, live));
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_EQ(mailbox.Pop()->Seq, i);
         }
-        ASSERT_EQ(live.load(), 14);
+        ASSERT_EQ(live.load(), 7);
     }
     ASSERT_EQ(live.load(), 0);
 }
 
-void test_mpsc_queue_many_producers() {
+// The consumer pops while the producers fill rings, close them and open the next ones
+void test_grow_mailbox_many_producers() {
     constexpr int producerCount = 8;
     constexpr int perProducer = 20000;
     std::atomic<int> live = 0;
-    TMpscQueue<TItem> queue;
+    TGrowMailbox<TItem> mailbox(2);
     std::atomic<bool> start = false;
     std::vector<std::thread> producers;
     for (int p = 0; p < producerCount; ++p) {
@@ -126,43 +305,75 @@ void test_mpsc_queue_many_producers() {
                 std::this_thread::yield();
             }
             for (int i = 0; i < perProducer; ++i) {
-                queue.Push(std::make_unique<TItem>(p, i, live));
+                mailbox.Push(TItem(p, i, live));
             }
         });
     }
 
-    std::vector<int> next(producerCount, 0);
-    int total = 0;
-    bool ordered = true;
+    TOrderCheck check(producerCount);
     start.store(true);
     const bool complete = WaitFor([&] {
-        while (auto item = queue.Pop()) {
-            ordered = ordered && item->Seq == next[item->Producer];
-            next[item->Producer] = item->Seq + 1;
-            ++total;
+        while (auto item = mailbox.Pop()) {
+            check.Take(item->Producer, item->Seq);
         }
-        return total == producerCount * perProducer;
+        return check.Total == producerCount * perProducer;
     });
     for (auto& producer : producers) {
         producer.join();
     }
     ASSERT_TRUE(complete);
-    ASSERT_TRUE(ordered);
-    ASSERT_TRUE(queue.Pop() == nullptr);
+    ASSERT_TRUE(check.Ordered);
+    ASSERT_FALSE(mailbox.Pop().has_value());
     ASSERT_EQ(live.load(), 0);
+}
+
+// Short bursts into a fresh mailbox: every round grows through several levels while the
+// consumer chases the producers across the closes
+void test_grow_mailbox_growth_race() {
+    constexpr int producerCount = 4;
+    constexpr int perProducer = 300;
+    for (int iteration = 0; iteration < 300; ++iteration) {
+        TGrowMailbox<uint64_t> mailbox(2);
+        std::atomic<bool> start = false;
+        std::vector<std::thread> producers;
+        for (int p = 0; p < producerCount; ++p) {
+            producers.emplace_back([&, p] {
+                while (!start.load()) {
+                    std::this_thread::yield();
+                }
+                for (int i = 0; i < perProducer; ++i) {
+                    mailbox.Push(Tag(p, i));
+                }
+            });
+        }
+        TOrderCheck check(producerCount);
+        start.store(true);
+        const bool complete = WaitFor([&] {
+            while (auto value = mailbox.Pop()) {
+                check.Take(*value);
+            }
+            return check.Total == producerCount * perProducer;
+        });
+        for (auto& producer : producers) {
+            producer.join();
+        }
+        ASSERT_TRUE(complete);
+        ASSERT_TRUE(check.Ordered);
+        ASSERT_FALSE(mailbox.Pop().has_value());
+    }
 }
 
 #ifndef _WIN32
 
 namespace {
 
-// The consumer side of the wakeup protocol from the TMpscQueue description
+// The consumer side of the wakeup protocol from the TGrowMailbox description
 template<typename TPoller, typename TFn>
-TFuture<void> Consume(TPoller& poller, INotifier& notifier, TMpscQueue<TItem>& queue, TFn fn) {
+TFuture<void> Consume(TPoller& poller, INotifier& notifier, TGrowMailbox<TItem>& mailbox, TFn fn) {
     while (true) {
         co_await notifier.Wait();
         int batch = 0;
-        while (auto item = queue.Pop()) {
+        while (auto item = mailbox.Pop()) {
             fn(*item);
             // Producers may push as fast as this pops: let the loop poll, so that it sees
             // a stop request. Yield() would be resumed in the same timer pass.
@@ -173,10 +384,9 @@ TFuture<void> Consume(TPoller& poller, INotifier& notifier, TMpscQueue<TItem>& q
     }
 }
 
-void Produce(INotifier& notifier, TMpscQueue<TItem>& queue, std::unique_ptr<TItem> item) {
-    if (queue.Push(std::move(item))) {
-        notifier.Notify();
-    }
+void Produce(INotifier& notifier, TGrowMailbox<TItem>& mailbox, TItem item) {
+    mailbox.Push(std::move(item));
+    notifier.Notify();
 }
 
 } // namespace
@@ -330,16 +540,16 @@ void test_loop_thread_calls_failure_hook() {
 // Each producer pushes one item and waits until the consumer has seen it: the consumer
 // goes to sleep between the rounds, and a lost wakeup stops the test at the deadline.
 template<typename TPoller>
-void test_mpsc_queue_wakes_consumer() {
+void test_grow_mailbox_wakes_consumer() {
     constexpr int producerCount = 3;
     constexpr int rounds = 2000;
     std::atomic<int> live = 0;
     TLoopThread<TPoller> io;
     TNotifier notifier(io.Poller());
-    TMpscQueue<TItem> queue;
+    TGrowMailbox<TItem> mailbox;
     std::array<std::atomic<int>, producerCount> seen = {};
     std::atomic<bool> ordered = true;
-    auto consumer = Consume(io.Poller(), notifier, queue, [&](TItem& item) {
+    auto consumer = Consume(io.Poller(), notifier, mailbox, [&](TItem& item) {
         if (item.Seq != seen[item.Producer].load()) {
             ordered.store(false);
         }
@@ -356,7 +566,7 @@ void test_mpsc_queue_wakes_consumer() {
                 if (i % 100 == p) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 }
-                Produce(notifier, queue, std::make_unique<TItem>(p, i, live));
+                Produce(notifier, mailbox, TItem(p, i, live));
                 if (!WaitFor([&] { return seen[p].load() == i + 1; })) {
                     return;
                 }
@@ -375,9 +585,9 @@ void test_mpsc_queue_wakes_consumer() {
 }
 
 // The loop stops while the producers keep pushing. What the consumer got is a prefix
-// of each producer's sequence, and the queue deletes the rest.
+// of each producer's sequence, and the mailbox destroys the rest.
 template<typename TPoller>
-void test_mpsc_queue_stop_under_load() {
+void test_grow_mailbox_stop_under_load() {
     constexpr int producerCount = 4;
     for (int iteration = 0; iteration < 30; ++iteration) {
         std::atomic<int> live = 0;
@@ -389,9 +599,9 @@ void test_mpsc_queue_stop_under_load() {
         {
             TLoopThread<TPoller> io;
             TNotifier notifier(io.Poller());
-            TMpscQueue<TItem> queue;
+            TGrowMailbox<TItem> mailbox;
             // next and ordered belong to the loop thread until Join()
-            auto consumer = Consume(io.Poller(), notifier, queue, [&](TItem& item) {
+            auto consumer = Consume(io.Poller(), notifier, mailbox, [&](TItem& item) {
                 ordered = ordered && item.Seq == next[item.Producer];
                 next[item.Producer] = item.Seq + 1;
                 consumed.fetch_add(1);
@@ -400,7 +610,7 @@ void test_mpsc_queue_stop_under_load() {
             for (int p = 0; p < producerCount; ++p) {
                 producers.emplace_back([&, p] {
                     for (int i = 0; !stopProducers.load(); ++i) {
-                        Produce(notifier, queue, std::make_unique<TItem>(p, i, live));
+                        Produce(notifier, mailbox, TItem(p, i, live));
                         if (i % 64 == 0) {
                             std::this_thread::yield();
                         }
@@ -410,9 +620,9 @@ void test_mpsc_queue_stop_under_load() {
             const bool running = WaitFor([&] { return consumed.load() > 1000 * (1 + iteration % 3); });
             io.Stop();
             io.Join();
-            // The producers outlive the loop, but not the queue and the notifier.
+            // The producers outlive the loop, but not the mailbox and the notifier.
             // Nobody pops this item any more.
-            Produce(notifier, queue, std::make_unique<TItem>(0, -1, live));
+            Produce(notifier, mailbox, TItem(0, -1, live));
             stopProducers.store(true);
             for (auto& producer : producers) {
                 producer.join();
@@ -423,6 +633,129 @@ void test_mpsc_queue_stop_under_load() {
         }
         ASSERT_EQ(live.load(), 0);
     }
+}
+
+namespace {
+
+// Records what a task or a posted coroutine of one producer saw on the loop thread
+struct TRunCheck {
+    explicit TRunCheck(int producers)
+        : Next(producers, 0)
+    { }
+
+    // Loop thread only
+    void Ran(int producer, int seq, bool onLoop) {
+        Ordered = Ordered && seq == Next[producer];
+        Next[producer] = seq + 1;
+        OnLoop = OnLoop && onLoop;
+        Done.fetch_add(1);
+    }
+
+    std::vector<int> Next;
+    bool Ordered = true;
+    bool OnLoop = true;
+    std::atomic<int> Done = 0;
+};
+
+template<typename TPoller>
+TFuture<void, TLazyDetachedPolicy> Submitted(TPoller* loopPoller, std::thread::id caller, TRunCheck& check, int producer, int seq) {
+    auto& poller = co_await TCurrentPoller<TPoller>{};
+    check.Ran(producer, seq, &poller == loopPoller && std::this_thread::get_id() != caller);
+}
+
+template<typename TPoller>
+struct TSwitchTo {
+    TLoopThread<TPoller>& Loop;
+
+    bool await_ready() const noexcept {
+        return false;
+    }
+
+    void await_suspend(std::coroutine_handle<> handle) {
+        Loop.Post(handle);
+    }
+
+    void await_resume() const noexcept {
+    }
+};
+
+// Started lazily, so it posts itself from a resume, after its ramp has returned (see Post).
+// Destroys itself on the loop thread when it ends there.
+template<typename TPoller>
+TFuture<void, TLazyDetachedPolicy> Posted(TLoopThread<TPoller>& io, TRunCheck& check, int producer, int seq) {
+    const auto caller = std::this_thread::get_id();
+    co_await TSwitchTo<TPoller>{io};
+    check.Ran(producer, seq, std::this_thread::get_id() != caller);
+}
+
+struct TDestroyCounter {
+    explicit TDestroyCounter(std::atomic<int>& count)
+        : Count(&count)
+    { }
+
+    TDestroyCounter(TDestroyCounter&& other) noexcept
+        : Count(std::exchange(other.Count, nullptr))
+    { }
+
+    ~TDestroyCounter() {
+        if (Count) {
+            Count->fetch_add(1);
+        }
+    }
+
+    std::atomic<int>* Count;
+};
+
+TFuture<void, TLazyDetachedPolicy> Counted(TDestroyCounter) {
+    co_return;
+}
+
+} // namespace
+
+// Submitted tasks and posted coroutines run on the loop thread, the tasks with its poller
+// as the current one, in the order in which each thread passed them
+template<typename TPoller>
+void test_loop_thread_submit_and_post() {
+    constexpr int producerCount = 3;
+    constexpr int perProducer = 2000;
+    TLoopThread<TPoller> io;
+    TRunCheck check(producerCount);
+    io.Start();
+    std::vector<std::thread> producers;
+    for (int p = 0; p < producerCount; ++p) {
+        producers.emplace_back([&, p] {
+            for (int i = 0; i < perProducer; ++i) {
+                if (i % 2 == 0) {
+                    io.Submit(Submitted(&io.Poller(), std::this_thread::get_id(), check, p, i));
+                } else {
+                    Posted(io, check, p, i).Start(nullptr);
+                }
+            }
+        });
+    }
+    for (auto& producer : producers) {
+        producer.join();
+    }
+    const bool complete = WaitFor([&] { return check.Done.load() == producerCount * perProducer; });
+    io.Stop();
+    io.Join();
+    ASSERT_TRUE(complete);
+    ASSERT_TRUE(check.Ordered);
+    ASSERT_TRUE(check.OnLoop);
+}
+
+// Tasks that never ran are destroyed with the TLoopThread
+template<typename TPoller>
+void test_loop_thread_destroys_unstarted_tasks() {
+    std::atomic<int> destroyed = 0;
+    {
+        TLoopThread<TPoller> io;
+        for (int i = 0; i < 100; ++i) {
+            io.Submit(Counted(TDestroyCounter(destroyed)));
+        }
+        ASSERT_EQ(destroyed.load(), 0);
+    }
+    ASSERT_EQ(destroyed.load(), 100);
 }
 
 #endif // _WIN32
@@ -451,17 +784,24 @@ int main(int argc, char* argv[]) {
 
     testing::InitGoogleTest(&argc, argv);
 
-    ADD_TEST(unit_test, test_mpsc_queue_single_producer_order);
-    ADD_TEST(unit_test, test_mpsc_queue_reports_empty);
-    ADD_TEST(unit_test, test_mpsc_queue_deletes_unpopped);
-    ADD_TEST(unit_test, test_mpsc_queue_many_producers);
+    ADD_TEST(unit_test, test_mpsc_ring_full_and_closed);
+    ADD_TEST(unit_test, test_mpsc_ring_keeps_refused_value);
+    ADD_TEST(unit_test, test_mpsc_ring_wraparound_race);
+    ADD_TEST(unit_test, test_mpsc_ring_close_race);
+    ADD_TEST(unit_test, test_grow_mailbox_single_producer_order);
+    ADD_TEST(unit_test, test_grow_mailbox_grows);
+    ADD_TEST(unit_test, test_grow_mailbox_destroys_unpopped);
+    ADD_TEST(unit_test, test_grow_mailbox_many_producers);
+    ADD_TEST(unit_test, test_grow_mailbox_growth_race);
 #ifndef _WIN32
     ADD_TEST(my_unit_poller, test_loop_thread_runs_coroutines);
     ADD_TEST(my_unit_poller, test_loop_thread_stop);
     ADD_TEST(unit_test, test_loop_thread_rethrows_loop_exception);
     ADD_TEST(unit_test, test_loop_thread_calls_failure_hook);
-    ADD_TEST(my_unit_poller, test_mpsc_queue_wakes_consumer);
-    ADD_TEST(my_unit_poller, test_mpsc_queue_stop_under_load);
+    ADD_TEST(my_unit_poller, test_loop_thread_submit_and_post);
+    ADD_TEST(my_unit_poller, test_loop_thread_destroys_unstarted_tasks);
+    ADD_TEST(my_unit_poller, test_grow_mailbox_wakes_consumer);
+    ADD_TEST(my_unit_poller, test_grow_mailbox_stop_under_load);
 #endif
 
     return RUN_ALL_TESTS();
