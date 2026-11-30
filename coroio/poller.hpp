@@ -8,6 +8,8 @@
 #include <queue>
 #include <system_error>
 #include <assert.h>
+#include <atomic>
+#include <thread>
 
 #include "base.hpp"
 
@@ -66,6 +68,25 @@ public:
         }
     }
 
+    /**
+     * @brief Binds the poller to the calling thread (Debug builds only; no-op with NDEBUG).
+     *
+     * From now on, registering waits or timers and removing events from another thread
+     * fails an assertion. A poller starts unowned: any thread may use it, so setup code
+     * works. TLoop::Loop() binds and unbinds the poller by itself.
+     */
+    void SetOwnerThread() {
+#ifndef NDEBUG
+        OwnerThread_.store(std::this_thread::get_id(), std::memory_order_relaxed);
+#endif
+    }
+    /// Unbinds the poller (Debug builds only), so the next owner may take it over.
+    void ClearOwnerThread() {
+#ifndef NDEBUG
+        OwnerThread_.store(std::thread::id{}, std::memory_order_relaxed);
+#endif
+    }
+
 #ifndef _WIN32
     /// Creates a notifier on the poller thread. The poller must outlive it.
     virtual std::unique_ptr<INotifier> CreateNotifier();
@@ -81,6 +102,7 @@ public:
      * @return A unique timer ID.
      */
     unsigned AddTimer(TTime deadline, THandle h) {
+        AssertOwnerThread();
         Timers_.emplace(TTimer{deadline, TimerId_, h});
         return TimerId_++;
     }
@@ -96,6 +118,7 @@ public:
      * @return True if the timer had already fired; false otherwise.
      */
     bool RemoveTimer(unsigned timerId, TTime deadline) {
+        AssertOwnerThread();
         bool fired = timerId == LastFiredTimer_;
         if (!fired) {
             Timers_.emplace(TTimer{deadline, timerId, {}}); // insert empty timer before existing
@@ -113,6 +136,7 @@ public:
      * @param h  Coroutine to resume when data is available.
      */
     void AddRead(int fd, THandle h) {
+        AssertOwnerThread();
         MaxFd_ = std::max(MaxFd_, fd);
         Changes_.emplace_back(TEvent{fd, TEvent::READ, h});
     }
@@ -126,6 +150,7 @@ public:
      * @param h  Coroutine to resume when ready for writing.
      */
     void AddWrite(int fd, THandle h) {
+        AssertOwnerThread();
         MaxFd_ = std::max(MaxFd_, fd);
         Changes_.emplace_back(TEvent{fd, TEvent::WRITE, h});
     }
@@ -151,6 +176,7 @@ public:
             throw std::system_error(std::make_error_code(std::errc::operation_not_supported),
                 "remote hang-up is not reported by this poller");
         }
+        AssertOwnerThread();
         MaxFd_ = std::max(MaxFd_, fd);
         Changes_.emplace_back(TEvent{fd, TEvent::RHUP, h});
     }
@@ -204,6 +230,7 @@ public:
      * @param h  The coroutine handle passed with it.
      */
     void RemoveEvent(int fd, THandle h) {
+        AssertOwnerThread();
         for (auto& event : ReadyEvents_) {
             if (event.Handle == h) {
                 event.Handle = {};
@@ -437,6 +464,7 @@ protected:
     }
     /// Clears the lists of ready events and pending changes.
     void Reset() {
+        AssertOwnerThread();
         for (const auto& change : Changes_) {
             if (change.Fd >= 0 && change.Fd < static_cast<int>(Removal_.size())) {
                 Removal_[change.Fd] = -1;
@@ -453,6 +481,7 @@ protected:
      * fired by comparing its ID to LastFiredTimer_.
      */
     void ProcessTimers() {
+        AssertOwnerThread();
         auto now = TClock::now();
         bool first = true;
         unsigned prevId = 0;
@@ -472,6 +501,15 @@ protected:
         LastTimersProcessTime_ = now;
     }
 
+    /// Debug: aborts if another thread than the owner touches Changes_ / Timers_.
+    void AssertOwnerThread() const {
+#ifndef NDEBUG
+        const auto owner = OwnerThread_.load(std::memory_order_relaxed);
+        assert((owner == std::thread::id{} || owner == std::this_thread::get_id())
+            && "the poller is used from a thread other than its owner");
+#endif
+    }
+
     int MaxFd_ = 0; ///< Highest file descriptor in use.
     bool SupportsRemoteHup_ = false; ///< Set by the constructors of backends that report remote hang-ups.
     std::vector<TEvent> Changes_; ///< Pending changes (registered events).
@@ -485,6 +523,7 @@ protected:
 
 private:
     void QueueRemoval(int fd, int close) {
+        AssertOwnerThread();
         assert(fd >= 0);
         MaxFd_ = std::max(MaxFd_, fd);
         if (fd >= static_cast<int>(Removal_.size())) {
@@ -497,6 +536,7 @@ private:
         return fd >= 0 && fd < static_cast<int>(Removal_.size()) && Removal_[fd] >= 0;
     }
 
+    std::atomic<std::thread::id> OwnerThread_{}; ///< Debug only: the thread allowed to use the poller; unset = any.
     std::vector<int> Removal_; ///< Per descriptor: index in Changes_ of its last removal in this batch, or -1.
 };
 

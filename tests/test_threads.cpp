@@ -891,6 +891,52 @@ void test_loop_thread_destroys_unstarted_tasks() {
 #define my_unit_poller(f) my_unit_test2(f, TSelect, TPoll)
 #endif
 
+#if !defined(_WIN32) && !defined(NDEBUG)
+
+// A poller is used only from its owner thread; a foreign thread aborts in Debug builds.
+template<typename TPoller>
+void test_poller_foreign_thread_aborts() {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    // The loop thread owns the poller once Start() has run its loop
+    EXPECT_DEATH({
+        TLoopThread<TPoller> io;
+        io.Start();
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        io.Poller().AddTimer(TClock::now() + std::chrono::hours(1), {});
+    }, "other than its owner");
+    // The thread that calls TLoop::Loop() owns the poller
+    EXPECT_DEATH({
+        TLoop<TPoller> loop;
+        std::thread stranger([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            loop.Poller().RemoveEvent(0, {});
+        });
+        loop.Loop();
+    }, "other than its owner");
+}
+
+template<typename TPoller>
+void test_poller_owner_transfer() {
+    // Unowned: the creating thread may set up before Start()
+    TLoopThread<TPoller> io;
+    auto timer = io.Poller().AddTimer(TClock::now() + std::chrono::hours(1), {});
+    io.Start();
+    io.Stop();
+    io.Join();
+    // The loop thread has exited and released the poller: the owner thread may use it again
+    io.Poller().RemoveTimer(timer, TClock::now() + std::chrono::hours(1));
+    // A thread other than the creator may take an unowned poller over
+    TLoop<TPoller> loop;
+    std::thread other([&] {
+        loop.Poller().AddTimer(TClock::now() + std::chrono::hours(1), {});
+        loop.Poller().SetOwnerThread();
+        loop.Poller().ClearOwnerThread();
+    });
+    other.join();
+}
+
+#endif
+
 int main(int argc, char* argv[]) {
     TInitializer init;
 
@@ -917,6 +963,10 @@ int main(int argc, char* argv[]) {
     ADD_TEST(my_unit_poller, test_loop_thread_destroys_unstarted_tasks);
     ADD_TEST(my_unit_poller, test_grow_mailbox_wakes_consumer);
     ADD_TEST(my_unit_poller, test_grow_mailbox_stop_under_load);
+#ifndef NDEBUG
+    ADD_TEST(my_unit_poller, test_poller_foreign_thread_aborts);
+    ADD_TEST(my_unit_poller, test_poller_owner_transfer);
+#endif
 #endif
 
     return RUN_ALL_TESTS();
