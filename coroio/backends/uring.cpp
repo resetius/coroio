@@ -63,6 +63,7 @@ TUring::~TUring() {
 }
 
 void TUring::Read(int fd, void* buf, int size, TOperation& op) {
+    AssertOwnerThread();
     struct io_uring_sqe *sqe = GetSqe(op, fd);
     io_uring_prep_read(sqe, fd, buf, size, -1);
     //io_uring_prep_read_fixed(sqe, fd, Buffer_.data(), size, 0, 0);
@@ -70,6 +71,7 @@ void TUring::Read(int fd, void* buf, int size, TOperation& op) {
 }
 
 void TUring::Write(int fd, const void* buf, int size, TOperation& op) {
+    AssertOwnerThread();
     struct io_uring_sqe *sqe = GetSqe(op, fd);
     io_uring_prep_write(sqe, fd, buf, size, -1);
     //memcpy(Buffer_.data(), buf, size);
@@ -78,30 +80,35 @@ void TUring::Write(int fd, const void* buf, int size, TOperation& op) {
 }
 
 void TUring::Recv(int fd, void* buf, int size, TOperation& op) {
+    AssertOwnerThread();
     struct io_uring_sqe *sqe = GetSqe(op, fd);
     io_uring_prep_recv(sqe, fd, buf, size, 0);
     SetData(sqe, op);
 }
 
 void TUring::Send(int fd, const void* buf, int size, TOperation& op) {
+    AssertOwnerThread();
     struct io_uring_sqe *sqe = GetSqe(op, fd);
     io_uring_prep_send(sqe, fd, buf, size, 0);
     SetData(sqe, op);
 }
 
 void TUring::Accept(int fd, sockaddr* addr, socklen_t* len, TOperation& op) {
+    AssertOwnerThread();
     struct io_uring_sqe *sqe = GetSqe(op, fd);
     io_uring_prep_accept(sqe, fd, addr, len, SOCK_CLOEXEC);
     SetData(sqe, op);
 }
 
 void TUring::Connect(int fd, const sockaddr* addr, socklen_t len, TOperation& op) {
+    AssertOwnerThread();
     struct io_uring_sqe *sqe = GetSqe(op, fd);
     io_uring_prep_connect(sqe, fd, addr, len);
     SetData(sqe, op);
 }
 
 void TUring::Cancel(int fd) {
+    AssertOwnerThread();
     if (!HasOperations(fd)) {
         return;
     }
@@ -159,6 +166,7 @@ bool TUring::HasOperations(int fd) const {
 }
 
 int TUring::Cancel(TOperation& op) {
+    AssertOwnerThread();
     op.Handle = {};
     if (Completions_.Drop(op)) {
         return op.Result;
@@ -297,6 +305,7 @@ void TUring::WakeupReadyHandles() {
 }
 
 void TUring::Submit() {
+    AssertOwnerThread();
     int err;
     if ((err = io_uring_submit(&Ring_)) < 0) {
         throw std::system_error(-err, std::generic_category(), "io_uring_submit");

@@ -26,6 +26,9 @@ namespace NNet {
  * - until `Start()` and after `Join()` — the thread that owns the TLoopThread;
  * - in between — the loop thread only.
  *
+ * The loop thread takes the poller over asynchronously, when its loop starts, so the
+ * creator must not touch the poller after `Start()`; Debug builds assert it.
+ *
  * Create the sockets, notifiers and coroutines of this poller before `Start()`
  * and destroy them after `Join()`. While the loop runs, other threads reach its
  * coroutines only through thread-safe objects: `INotifier`, `TGrowMailbox`, and

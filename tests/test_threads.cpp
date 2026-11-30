@@ -897,21 +897,40 @@ void test_loop_thread_destroys_unstarted_tasks() {
 template<typename TPoller>
 void test_poller_foreign_thread_aborts() {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
-    // The loop thread owns the poller once Start() has run its loop
+    // A task that ran on the loop thread shows that the thread owns the poller
     EXPECT_DEATH({
         TLoopThread<TPoller> io;
+        std::atomic<bool> owned = false;
+        io.Submit([](std::atomic<bool>& owned) -> TFuture<void, TLazyDetachedPolicy> {
+            owned.store(true);
+            co_return;
+        }(owned));
         io.Start();
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        ASSERT_TRUE(WaitFor([&] { return owned.load(); }));
         io.Poller().AddTimer(TClock::now() + std::chrono::hours(1), {});
     }, "other than its owner");
     // The thread that calls TLoop::Loop() owns the poller
     EXPECT_DEATH({
         TLoop<TPoller> loop;
+        std::atomic<bool> owned = false;
+        std::atomic<bool> touched = false;
+        // Sets the flag in the first loop step, then ends the loop if the stranger survives
+        auto watch = [](TLoop<TPoller>& loop, std::atomic<bool>& owned, std::atomic<bool>& touched) -> TFuture<void> {
+            co_await loop.Poller().Yield();
+            owned.store(true);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!touched.load() && std::chrono::steady_clock::now() < deadline) {
+                co_await loop.Poller().Sleep(std::chrono::milliseconds(1));
+            }
+            loop.Stop();
+        }(loop, owned, touched);
         std::thread stranger([&] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            WaitFor([&] { return owned.load(); });
             loop.Poller().RemoveEvent(0, {});
+            touched.store(true);
         });
         loop.Loop();
+        stranger.join();
     }, "other than its owner");
 }
 
