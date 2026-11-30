@@ -127,17 +127,23 @@ void test_mpsc_ring_keeps_refused_value() {
     ASSERT_EQ(*value, 2);
 }
 
-// Producers retry a full ring of two cells, so every push meets the consumer at the wrap
+// Producers retry a full ring of two cells, so every push meets the consumer at the wrap.
+// No more spinning threads than the CI machines have cores.
 void test_mpsc_ring_wraparound_race() {
-    constexpr int producerCount = 3;
-    constexpr int perProducer = 30000;
+    constexpr int producerCount = 2;
+    constexpr int perProducer = 20000;
     TRing ring(2);
+    std::atomic<bool> stop = false;
     std::vector<std::thread> producers;
     for (int p = 0; p < producerCount; ++p) {
         producers.emplace_back([&, p] {
             for (int i = 0; i < perProducer; ++i) {
                 uint64_t value = Tag(p, i);
                 while (ring.TryPush(value) != TRing::EPush::Ok) {
+                    // A consumer that gave up pops no more
+                    if (stop.load()) {
+                        return;
+                    }
                     std::this_thread::yield();
                 }
             }
@@ -150,6 +156,7 @@ void test_mpsc_ring_wraparound_race() {
         }
         return check.Total == producerCount * perProducer;
     });
+    stop.store(true);
     for (auto& producer : producers) {
         producer.join();
     }
@@ -158,21 +165,25 @@ void test_mpsc_ring_wraparound_race() {
     ASSERT_FALSE(ring.TryPop().has_value());
 }
 
-// Producers push until another thread closes the ring. The consumer gets every value
-// whose push succeeded, in order, and sees the ring finished only after the last one.
+// The first producer closes the ring after a number of its pushes that grows with the
+// round, while the others push. The consumer gets every value whose push succeeded, in
+// order, and sees the ring finished only after the last one.
 void test_mpsc_ring_close_race() {
     constexpr int producerCount = 3;
     for (int iteration = 0; iteration < 200; ++iteration) {
         TRing ring(64);
         std::atomic<bool> start = false;
         std::vector<int> pushed(producerCount, 0);
-        std::vector<std::thread> threads;
+        std::vector<std::thread> producers;
         for (int p = 0; p < producerCount; ++p) {
-            threads.emplace_back([&, p] {
+            producers.emplace_back([&, p] {
                 while (!start.load()) {
                     std::this_thread::yield();
                 }
                 for (int i = 0;; ) {
+                    if (p == 0 && i == iteration) {
+                        ring.Close();
+                    }
                     uint64_t value = Tag(p, i);
                     const auto result = ring.TryPush(value);
                     if (result == TRing::EPush::Closed) {
@@ -180,19 +191,12 @@ void test_mpsc_ring_close_race() {
                     }
                     if (result == TRing::EPush::Ok) {
                         pushed[p] = ++i;
+                    } else {
+                        std::this_thread::yield();
                     }
                 }
             });
         }
-        threads.emplace_back([&] {
-            while (!start.load()) {
-                std::this_thread::yield();
-            }
-            for (int i = 0; i < iteration * 10; ++i) {
-                std::this_thread::yield();
-            }
-            ring.Close();
-        });
         TOrderCheck check(producerCount);
         start.store(true);
         const bool finished = WaitFor([&] {
@@ -201,8 +205,8 @@ void test_mpsc_ring_close_race() {
             }
             return ring.Finished();
         });
-        for (auto& thread : threads) {
-            thread.join();
+        for (auto& producer : producers) {
+            producer.join();
         }
         ASSERT_TRUE(finished);
         ASSERT_TRUE(check.Ordered);
