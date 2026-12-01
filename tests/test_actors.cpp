@@ -410,6 +410,124 @@ void test_schedule_cancel() {
     ASSERT_TRUE(elapsed >= std::chrono::milliseconds(10) && elapsed < std::chrono::milliseconds(1000));
 }
 
+struct TValueMessage {
+    static constexpr TMessageId MessageId = 410;
+    int Value = 0;
+};
+
+class TValueRecorder : public IActor {
+public:
+    explicit TValueRecorder(std::vector<int>& values)
+        : Values(values)
+    { }
+
+    void Receive(TMessageId, TBlob blob, TActorContext::TPtr ctx) override {
+        Values.push_back(DeserializeNear<TValueMessage>(blob).Value);
+        if (Values.back() == 3) {
+            ctx->Send<TPoison>(ctx->Self());
+        }
+    }
+
+    std::vector<int>& Values;
+};
+
+// The context reaches TActorSystem's Register, Schedule and Cancel through IActorRuntime.
+class TRuntimeUser : public IActor {
+public:
+    explicit TRuntimeUser(std::vector<int>& values)
+        : Values(values)
+    { }
+
+    void Receive(TMessageId, TBlob, TActorContext::TPtr ctx) override {
+        auto child = ctx->Register(std::make_unique<TValueRecorder>(Values));
+        ctx->Send<TValueMessage>(child, 1);
+        auto now = TClock::now();
+        ctx->Cancel(ctx->Schedule<TValueMessage>(now + std::chrono::milliseconds(5), ctx->Self(), child, 2));
+        ctx->Schedule<TValueMessage>(now + std::chrono::milliseconds(10), ctx->Self(), child, 3);
+        ctx->Send<TPoison>(ctx->Self());
+    }
+
+    std::vector<int>& Values;
+};
+
+void test_actor_context_register_schedule_cancel() {
+    TLoop<TDefaultPoller> loop;
+    TActorSystem actorSystem(&loop.Poller());
+    std::vector<int> values;
+    auto user = actorSystem.Register(std::make_unique<TRuntimeUser>(values));
+    actorSystem.Send<TValueMessage>(user, user);
+    actorSystem.Serve();
+    while (actorSystem.ActorsSize() > 0) {
+        loop.Step();
+    }
+    ASSERT_EQ(values, (std::vector<int>{1, 3}));
+}
+
+// A runtime other than TActorSystem, which the context reaches only through IActorRuntime.
+class TRecordingRuntime : public IActorRuntime {
+public:
+    void Send(TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob, TExecSite) override {
+        Sent.push_back({sender, recipient, messageId, std::move(blob)});
+    }
+
+    NActors::TEvent Schedule(TTime when, TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob, TExecSite) override {
+        Sent.push_back({sender, recipient, messageId, std::move(blob)});
+        return {7, when};
+    }
+
+    void Cancel(NActors::TEvent event) override {
+        Cancelled.push_back(event.first);
+    }
+
+    TActorId Register(IActor::TPtr actor, TExecSite) override {
+        Registered.push_back(std::move(actor));
+        return TActorId{1, 200, 5};
+    }
+
+    std::vector<TEnvelope> Sent;
+    std::vector<unsigned> Cancelled;
+    std::vector<IActor::TPtr> Registered;
+    int Deallocated = 0;
+
+private:
+    void DeallocateActorContext(TActorContext*) override {
+        ++Deallocated;
+    }
+};
+
+void test_actor_context_runtime_interface() {
+    TAllocator alloc;
+    TRecordingRuntime runtime;
+    ASSERT_FALSE(runtime.SingleThread());
+    const TActorId sender{1, 130, 1};
+    const TActorId self{1, 131, 2};
+    const TActorId other{1, 132, 3};
+    const TActorId to{1, 133, 4};
+
+    alignas(TMockActorContext) std::byte storage[sizeof(TMockActorContext)];
+    TActorContext::TPtr ctx(::new (storage) TMockActorContext(sender, self, &runtime));
+    ctx->Send<TValueMessage>(to, 1);
+    ctx->Forward<TValueMessage>(to, 2);
+    ctx->SendAs<TValueMessage>(other, to, 3);
+    ctx->Send(to, TValueMessage::MessageId, SerializeNear<TValueMessage>(alloc, 4));
+    auto event = ctx->Schedule<TValueMessage>(TClock::now(), other, to, 5);
+    ctx->Cancel(event);
+    ASSERT_EQ(ctx->Register(std::make_unique<TSingleShotActor>()), (TActorId{1, 200, 5}));
+    ctx.reset();
+
+    const TActorId senders[] = {self, sender, other, self, other};
+    ASSERT_EQ(runtime.Sent.size(), 5);
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_EQ(runtime.Sent[i].Sender, senders[i]);
+        ASSERT_EQ(runtime.Sent[i].Recipient, to);
+        ASSERT_EQ(runtime.Sent[i].MessageId, TValueMessage::MessageId);
+        ASSERT_EQ(DeserializeNear<TValueMessage>(runtime.Sent[i].Blob).Value, i + 1);
+    }
+    ASSERT_EQ(runtime.Cancelled, (std::vector<unsigned>{7}));
+    ASSERT_EQ(runtime.Registered.size(), 1);
+    ASSERT_EQ(runtime.Deallocated, 1);
+}
+
 struct TEmptyMessage {
     bool operator==(const TEmptyMessage&) const = default;
 };
@@ -2654,6 +2772,8 @@ int main(int argc, char** argv) {
     ADD_TEST(unit_test, test_async_handler_scatter_gather);
     ADD_TEST(unit_test, test_schedule);
     ADD_TEST(unit_test, test_schedule_cancel);
+    ADD_TEST(unit_test, test_actor_context_register_schedule_cancel);
+    ADD_TEST(unit_test, test_actor_context_runtime_interface);
     ADD_TEST(unit_test, test_serialize_zero_size);
     ADD_TEST(unit_test, test_serialize_pod);
     ADD_TEST(unit_test, test_serialize_non_pod);

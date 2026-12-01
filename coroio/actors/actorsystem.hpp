@@ -99,7 +99,7 @@ private:
  * loop.Loop();
  * @endcode
  */
-class TActorSystem
+class TActorSystem final : public IActorRuntime
 {
 public:
     /**
@@ -110,7 +110,8 @@ public:
      *                all processes in a distributed cluster.
      */
     TActorSystem(TPollerBase* poller, TNodeId nodeId = 1, std::function<void(const std::string&)> logger = {})
-        : Poller(poller)
+        : IActorRuntime(true)
+        , Poller(poller)
         , NodeId_(nodeId)
         , Logger_(std::move(logger))
     { }
@@ -222,7 +223,7 @@ public:
      * Safe to call even if the message has already been delivered.
      * @param event Handle returned by `Schedule()`.
      */
-    void Cancel(TEvent event);
+    void Cancel(TEvent event) override;
 
     /**
      * @brief Sends a request and returns an awaitable for the reply of type `T`.
@@ -346,6 +347,19 @@ public:
         }
     }
 
+    // IActorRuntime: one thread has one site.
+    void Send(TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob, TExecSite) override {
+        Send(sender, recipient, messageId, std::move(blob));
+    }
+
+    TEvent Schedule(TTime when, TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob, TExecSite) override {
+        return Schedule(when, sender, recipient, messageId, std::move(blob));
+    }
+
+    TActorId Register(IActor::TPtr actor, TExecSite) override {
+        return Register(std::move(actor));
+    }
+
 private:
     void GcIterationSync();
     void ExecuteSync();
@@ -451,7 +465,7 @@ private:
         return ContextAllocator.Allocate();
     }
 
-    void DeallocateActorContext(TActorContext* ptr) {
+    void DeallocateActorContext(TActorContext* ptr) override {
         ContextAllocator.Deallocate(ptr);
     }
 
@@ -539,37 +553,46 @@ void TAsk<T>::Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx)
     ctx->Send<TPoison>(ctx->Self());
 }
 
+inline TActorSystem* TActorContext::System() const {
+    assert(Runtime->SingleThread());
+    return static_cast<TActorSystem*>(Runtime);
+}
+
 inline TFuture<void> TActorContext::Sleep(TTime until) {
-    co_return co_await ActorSystem->Sleep(until);
+    co_return co_await System()->Sleep(until);
 }
 
 template<typename Rep, typename Period>
 inline TFuture<void> TActorContext::Sleep(std::chrono::duration<Rep,Period> duration) {
-    co_return co_await ActorSystem->Sleep(duration);
+    co_return co_await System()->Sleep(duration);
 }
 
 template<typename T, typename TQuestion>
 inline TFuture<T> TActorContext::Ask(TActorId recipient, TQuestion&& question) {
-    co_return co_await ActorSystem->Ask<T>(recipient, std::forward<TQuestion>(question));
+    co_return co_await System()->Ask<T>(recipient, std::forward<TQuestion>(question));
 }
 
 template<typename T, typename... Args>
 inline void TActorContext::Send(TActorId to, Args&&... args) {
-    ActorSystem->Send<T>(Self(), to, std::forward<Args>(args)...);
+    SendAs<T>(Self(), to, std::forward<Args>(args)...);
 }
 template<typename T, typename... Args>
 inline void TActorContext::Forward(TActorId to, Args&&... args) {
-    ActorSystem->Send<T>(Sender(), to, std::forward<Args>(args)...);
+    SendAs<T>(Sender(), to, std::forward<Args>(args)...);
 }
 
 template<typename T, typename... Args>
 inline void TActorContext::SendAs(TActorId from, TActorId to, Args&&... args) {
-    ActorSystem->Send<T>(from, to, std::forward<Args>(args)...);
+    if (Runtime->SingleThread()) [[likely]] {
+        System()->Send<T>(from, to, std::forward<Args>(args)...);
+    } else {
+        SendAs(from, to, T::MessageId, SerializeNear<T>(PodAllocator, std::forward<Args>(args)...));
+    }
 }
 
 template<typename T, typename... Args>
 inline TEvent TActorContext::Schedule(TTime when, TActorId sender, TActorId recipient, Args&&... args) {
-    auto blob = SerializeNear<T>(ActorSystem->GetPodAllocator(), std::forward<Args>(args)...);
+    auto blob = SerializeNear<T>(PodAllocator, std::forward<Args>(args)...);
     return Schedule(when, sender, recipient, T::MessageId, std::move(blob));
 }
 
@@ -580,8 +603,11 @@ inline void* TActorContext::operator new(size_t size, TActorSystem* actorSystem)
 inline void TActorContext::operator delete(void* ptr) {
     if (ptr) {
         auto* self = static_cast<TActorContext*>(ptr);
-        auto* actorSystem = self->ActorSystem;
-        actorSystem->DeallocateActorContext(self);
+        if (self->Runtime->SingleThread()) [[likely]] {
+            self->System()->DeallocateActorContext(self);
+        } else {
+            self->Runtime->DeallocateActorContext(self);
+        }
     }
 }
 

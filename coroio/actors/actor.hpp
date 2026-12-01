@@ -129,6 +129,48 @@ public:
 
 using TEvent = std::pair<unsigned, TTime>;
 
+class TActorContext;
+
+/// Where the code of an actor runs: a loop of a multi-threaded runtime, always 0 in TActorSystem.
+struct TExecSite {
+    uint16_t Loop = 0;
+};
+
+/**
+ * @brief The actor runtime behind `TActorContext`.
+ *
+ * `TActorSystem` is the single-threaded runtime. The context calls it directly when
+ * `SingleThread()` is set, so its inlined send path stays as it is; other runtimes are
+ * reached through the virtual methods.
+ */
+class IActorRuntime {
+public:
+    virtual ~IActorRuntime() = default;
+
+    virtual void Send(TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob, TExecSite site) = 0;
+    virtual TEvent Schedule(TTime when, TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob, TExecSite site) = 0;
+    virtual void Cancel(TEvent event) = 0;
+    virtual TActorId Register(std::unique_ptr<IActor> actor, TExecSite site) = 0;
+
+    /// True only for `TActorSystem`, which `TActorContext` then calls without virtual dispatch.
+    bool SingleThread() const {
+        return SingleThread_;
+    }
+
+protected:
+    // Only TActorSystem passes true: the context casts a single-threaded runtime to it.
+    explicit IActorRuntime(bool singleThread = false)
+        : SingleThread_(singleThread)
+    { }
+
+private:
+    virtual void DeallocateActorContext(TActorContext* ptr) = 0;
+
+    bool SingleThread_;
+
+    friend class TActorContext;
+};
+
 /**
  * @brief Context object providing actor communication and scheduling capabilities
  *
@@ -349,15 +391,31 @@ public:
     static void operator delete(void* ptr);
 
 private:
-    TActorContext(TActorId sender, TActorId self, TActorSystem* actorSystem)
+    TActorContext(TActorId sender, TActorId self, IActorRuntime* runtime)
         : Sender_(sender)
         , Self_(self)
-        , ActorSystem(actorSystem)
+        , Runtime(runtime)
     { }
+
+    // Sleep, Ask, async handlers and notifiers have no IActorRuntime path yet.
+    TActorSystem* System() const;
+
+    // Payloads of typed messages that go through IActorRuntime; stateless like TActorSystem's.
+    struct TPodAllocator {
+        void* Acquire(size_t size) {
+            return ::operator new(size);
+        }
+
+        void Release(void* ptr) {
+            ::operator delete(ptr);
+        }
+    };
+    static inline TPodAllocator PodAllocator;
 
     TActorId Sender_;              ///< Sender of the current message
     TActorId Self_;                ///< This actor's ID
-    TActorSystem* ActorSystem = nullptr;  ///< Pointer to the actor system
+    IActorRuntime* Runtime = nullptr;  ///< Runtime that delivered the message
+    TExecSite Site_;               ///< Where the handler runs
 
     friend class TActorSystem;
     friend class TMockActorContext;
@@ -371,8 +429,8 @@ private:
  */
 class TMockActorContext : public TActorContext {
 public:
-    TMockActorContext(TActorId sender, TActorId self, TActorSystem* actorSystem)
-        : TActorContext(sender, self, actorSystem)
+    TMockActorContext(TActorId sender, TActorId self, IActorRuntime* runtime)
+        : TActorContext(sender, self, runtime)
     { }
 };
 

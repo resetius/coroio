@@ -24,38 +24,42 @@ std::unique_ptr<INotifier> TActorSystem::CreateNotifier() {
 }
 
 std::unique_ptr<INotifier> TActorContext::CreateNotifier() {
-    return ActorSystem->CreateNotifier();
+    return System()->CreateNotifier();
 }
 #endif
 
 void TActorContext::Send(TActorId to, TMessageId messageId, TBlob blob)
 {
-    ActorSystem->Send(Self(), to, messageId, std::move(blob));
+    SendAs(Self(), to, messageId, std::move(blob));
 }
 
 void TActorContext::Forward(TActorId to, TMessageId messageId, TBlob blob)
 {
-    ActorSystem->Send(Sender(), to, messageId, std::move(blob));
+    SendAs(Sender(), to, messageId, std::move(blob));
 }
 
 void TActorContext::SendAs(TActorId from, TActorId to, TMessageId messageId, TBlob blob)
 {
-    ActorSystem->Send(from, to, messageId, std::move(blob));
+    if (Runtime->SingleThread()) [[likely]] {
+        System()->Send(from, to, messageId, std::move(blob));
+    } else {
+        Runtime->Send(from, to, messageId, std::move(blob), Site_);
+    }
 }
 
 TEvent TActorContext::Schedule(TTime when, TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob)
 {
-    return ActorSystem->Schedule(when, sender, recipient, messageId, std::move(blob));
+    return Runtime->Schedule(when, sender, recipient, messageId, std::move(blob), Site_);
 }
 
 void TActorContext::Cancel(TEvent event)
 {
-    ActorSystem->Cancel(event);
+    Runtime->Cancel(event);
 }
 
 TActorId TActorContext::Register(std::unique_ptr<IActor> actor)
 {
-    return ActorSystem->Register(std::move(actor));
+    return Runtime->Register(std::move(actor), Site_);
 }
 
 TActorId TActorSystem::Register(IActor::TPtr actor) {
