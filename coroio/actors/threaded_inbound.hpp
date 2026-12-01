@@ -3,7 +3,7 @@
 #include "actorsystem.hpp"
 
 #include <coroio/accept_errors.hpp>
-#include <coroio/mpsc_queue.hpp>
+#include <coroio/grow_mailbox.hpp>
 #include <coroio/notifier.hpp>
 
 #include <atomic>
@@ -23,7 +23,7 @@ namespace NActors {
 // TODO: a batch is allocated on every read and freed on the actor thread. Recycle batches
 // through a return queue with a cap on spares, as TThreadedNode does with its segments.
 /// Envelopes of one read of an inbound connection, on their way from its I/O thread to the actors.
-struct TEnvelopeBatch : TMpscQueueNode<TEnvelopeBatch> {
+struct TEnvelopeBatch {
     std::vector<TEnvelope> Envelopes;
     /// Payload and header bytes of the envelopes
     size_t Bytes = 0;
@@ -32,9 +32,8 @@ struct TEnvelopeBatch : TMpscQueueNode<TEnvelopeBatch> {
 /**
  * @brief Delivery of `TThreadedInbound` to an actor system on another thread.
  *
- * - **I/O side** — `Deliver` pushes a batch into a `TMpscQueue` and wakes the actor side
- *   through a notifier of the actor system's poller if the queue was empty. Any number
- *   of I/O threads may deliver.
+ * - **I/O side** — `Deliver` pushes a batch into a `TGrowMailbox` and wakes the actor side
+ *   through a notifier of the actor system's poller. Any number of I/O threads may deliver.
  * - **Actor side** — a coroutine on that poller pops the batches and calls
  *   `TActorSystem::Send` for every envelope, in the order of `Deliver` calls of each
  *   thread. After every 2 MiB it lets the loop run its other coroutines and the actors,
@@ -78,9 +77,8 @@ public:
     void Deliver(std::unique_ptr<TEnvelopeBatch> batch) {
         // Relaxed: the count orders nothing, the batch itself goes through Queue_
         Queued_.fetch_add(batch->Bytes, std::memory_order_relaxed);
-        if (Queue_.Push(std::move(batch))) {
-            Notifier_->Notify();
-        }
+        Queue_.Push(std::move(batch));
+        Notifier_->Notify();
     }
 
     /// Bytes handed over and not passed to `Send` yet. Any thread.
@@ -106,11 +104,12 @@ private:
     TFuture<void> Consume() {
         size_t delivered = 0;
         while (true) {
-            auto batch = Queue_.Pop();
-            if (!batch) {
+            auto popped = Queue_.Pop();
+            if (!popped) {
                 co_await WaitForWork();
                 continue;
             }
+            auto* batch = popped->get();
             for (auto& envelope : batch->Envelopes) {
                 System_.Send(envelope.Sender, envelope.Recipient, envelope.MessageId, std::move(envelope.Blob));
             }
@@ -127,7 +126,7 @@ private:
     TActorSystem& System_;
     const size_t Limit_;
     std::unique_ptr<INotifier> Notifier_;
-    TMpscQueue<TEnvelopeBatch> Queue_;
+    TGrowMailbox<std::unique_ptr<TEnvelopeBatch>> Queue_;
     std::atomic<size_t> Queued_ = 0;
     TFuture<void> Consumer_;
 };

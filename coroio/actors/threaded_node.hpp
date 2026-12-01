@@ -3,7 +3,7 @@
 #include "node.hpp"
 #include "output_buffer.hpp"
 
-#include <coroio/mpsc_queue.hpp>
+#include <coroio/grow_mailbox.hpp>
 #include <coroio/notifier.hpp>
 
 #include <atomic>
@@ -215,9 +215,8 @@ public:
         next->Size = 0;
         SealedBytes_ += Current_->Size;
         Current_.swap(next);
-        if (Queue_.Push(std::move(next))) {
-            Notifier_.Notify();
-        }
+        Queue_.Push(std::move(next));
+        Notifier_.Notify();
     }
 
     THostPort GetHostPort() const override {
@@ -236,7 +235,7 @@ private:
 
     // Frames committed between two Drain calls. The buffer keeps its memory while the
     // segment goes around: producer, Queue_, I/O side, Returned_, Spare_, producer.
-    struct TSegment : TMpscQueueNode<TSegment> {
+    struct TSegment {
         // Counts itself: Segments() is what the node really holds, whatever path a segment took
         explicit TSegment(std::atomic<size_t>& live)
             : Live(live)
@@ -280,7 +279,7 @@ private:
     // does not send every spare buffer around again.
     std::unique_ptr<TSegment> TakeSpare() {
         while (auto segment = Returned_.Pop()) {
-            Spare_.push_back(std::move(segment));
+            Spare_.push_back(std::move(*segment));
         }
         if (Spare_.empty()) {
             return std::make_unique<TSegment>(Segments_);
@@ -330,11 +329,12 @@ private:
             if (!Connected_) {
                 co_await Connect();
             }
-            Writing_ = Queue_.Pop();
-            if (!Writing_) {
+            auto segment = Queue_.Pop();
+            if (!segment) {
                 co_await WaitForWork();
                 continue;
             }
+            Writing_ = std::move(*segment);
             // Counted before the write: a failed write drops the rest of the segment, as in TNode
             SentBytes_ += Writing_->Size;
             WritePayloads(*Writing_);
@@ -401,8 +401,8 @@ private:
     TNotifier<TPoller> Notifier_;
     // Declared before every owner of a segment, so it outlives the segments
     std::atomic<size_t> Segments_ = 0;
-    TMpscQueue<TSegment> Queue_;
-    TMpscQueue<TSegment> Returned_;
+    TGrowMailbox<std::unique_ptr<TSegment>> Queue_;
+    TGrowMailbox<std::unique_ptr<TSegment>> Returned_;
     std::atomic<bool> ConnectRequested_ = false;
     // Segments in Returned_ and Spare_
     std::atomic<size_t> SpareCount_ = 0;

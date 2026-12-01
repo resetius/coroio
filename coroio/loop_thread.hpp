@@ -2,24 +2,18 @@
 
 #include <coroio/notifier.hpp>
 #include <coroio/loop.hpp>
-#include <coroio/mpsc_queue.hpp>
+#include <coroio/grow_mailbox.hpp>
 #include <coroio/corochain.hpp>
 
 #include <cassert>
+#include <coroutine>
 #include <exception>
 #include <functional>
 #include <thread>
 #include <utility>
+#include <variant>
 
 namespace NNet {
-
-struct TLazyTaskHolder : TMpscQueueNode<TLazyTaskHolder> {
-    TLazyTaskHolder(TFuture<void, TLazyDetachedPolicy>&& task)
-        : Task(std::move(task))
-    { }
-
-    TFuture<void, TLazyDetachedPolicy> Task;
-};
 
 #ifndef _WIN32
 
@@ -34,7 +28,8 @@ struct TLazyTaskHolder : TMpscQueueNode<TLazyTaskHolder> {
  *
  * Create the sockets, notifiers and coroutines of this poller before `Start()`
  * and destroy them after `Join()`. While the loop runs, other threads reach its
- * coroutines only through thread-safe objects: `INotifier`, `TMpscQueue`.
+ * coroutines only through thread-safe objects: `INotifier`, `TGrowMailbox`, and
+ * `Submit` and `Post` of the TLoopThread.
  *
  * @code
  * TLoopThread<TDefaultPoller> io;
@@ -142,12 +137,38 @@ public:
         }
     }
 
+    /**
+     * @brief Starts `task` on the loop thread, with the poller of the loop as its
+     *        `TCurrentPoller`. Any thread.
+     *
+     * Tasks and handles of `Post` run in the order each thread passed them. A task that
+     * has not started when the TLoopThread is destroyed is destroyed with it.
+     */
     void Submit(TFuture<void, TLazyDetachedPolicy>&& task) {
-        TaskQueue_.Push(std::make_unique<TLazyTaskHolder>(std::move(task)));
+        Inbox_.Push(TWork(std::move(task)));
+        TaskNotifier_.Notify();
+    }
+
+    /**
+     * @brief Resumes the suspended coroutine `handle` on the loop thread. Any thread.
+     *
+     * Call it from `await_suspend` to move a coroutine to this loop. A handle that the
+     * loop has not resumed when it stops stays suspended, like every coroutine of a
+     * stopped loop, and its owner destroys it after `Join()`. The TLoopThread does not
+     * destroy it, because the frame may belong to a `TFuture` that will. A detached
+     * coroutine has no owner and leaks then, so it must have run before `Stop()`.
+     * With g++ 15 an eagerly started coroutine must not post itself from its first
+     * suspension: its ramp still writes the frame after that `await_suspend` returns.
+     */
+    void Post(std::coroutine_handle<> handle) {
+        Inbox_.Push(TWork(handle));
         TaskNotifier_.Notify();
     }
 
 private:
+    using TLazyTask = TFuture<void, TLazyDetachedPolicy>;
+    using TWork = std::variant<TLazyTask, std::coroutine_handle<>>;
+
     // TLoop::Stop() is not thread-safe, so the request comes through the notifier
     // and the loop thread stops its own loop.
     TFuture<void> WaitStop() {
@@ -158,8 +179,12 @@ private:
     TFuture<void> WaitTask() {
         while (true) {
             co_await TaskNotifier_.Wait();
-            while (auto holder = TaskQueue_.Pop()) {
-                std::move(holder->Task).Start(&Loop_.Poller());
+            while (auto work = Inbox_.Pop()) {
+                if (auto* task = std::get_if<TLazyTask>(&*work)) {
+                    std::move(*task).Start(&Loop_.Poller());
+                } else {
+                    std::get<std::coroutine_handle<>>(*work).resume();
+                }
             }
         }
     }
@@ -167,9 +192,9 @@ private:
     TLoop<TPoller> Loop_;
     TNotifier<TPoller> StopNotifier_;
     TNotifier<TPoller> TaskNotifier_;
+    TGrowMailbox<TWork> Inbox_;
     TFuture<void> Stopper_;
     TFuture<void> TaskWaiter_;
-    TMpscQueue<TLazyTaskHolder> TaskQueue_;
     std::exception_ptr Error_;
     std::thread Thread_;
 };
