@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -186,10 +188,10 @@ class TGrowMailbox {
     using TRing = NDetail::TMpscRing<T>;
 
 public:
-    /// `initialCapacity` is the size of the first ring: a power of two, at least 2.
+    /// `initialCapacity` is the size of the first ring, rounded up to a power of two, at least 2.
     explicit TGrowMailbox(size_t initialCapacity = 64)
-        : Initial_(initialCapacity)
-        , Consuming_(new TRing(initialCapacity))
+        : Initial_(std::bit_ceil(std::max<size_t>(initialCapacity, 2)))
+        , Consuming_(new TRing(Initial_))
     {
         Rings_[0].store(Consuming_, std::memory_order_relaxed);
     }

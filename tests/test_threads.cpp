@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <coroio/all.hpp>
@@ -241,6 +242,23 @@ void test_grow_mailbox_single_producer_order() {
     }
     ASSERT_EQ(popped, pushed);
     ASSERT_EQ(live.load(), 0);
+}
+
+// An initial capacity below 2 or not a power of two is rounded up
+void test_grow_mailbox_rounds_capacity() {
+    const std::pair<size_t, size_t> cases[] = {{0, 2}, {1, 2}, {3, 4}, {5, 8}};
+    for (const auto& [requested, rounded] : cases) {
+        TGrowMailbox<uint64_t> mailbox(requested);
+        ASSERT_EQ(mailbox.Capacity(), rounded);
+        for (uint64_t i = 0; i < rounded; ++i) {
+            mailbox.Push(uint64_t(i));
+        }
+        ASSERT_EQ(mailbox.Capacity(), rounded);
+        for (uint64_t i = 0; i < rounded; ++i) {
+            ASSERT_EQ(*mailbox.Pop(), i);
+        }
+        ASSERT_FALSE(mailbox.Pop().has_value());
+    }
 }
 
 // A mailbox that keeps up stays in its first ring; a backlog opens larger ones
@@ -793,6 +811,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(unit_test, test_mpsc_ring_wraparound_race);
     ADD_TEST(unit_test, test_mpsc_ring_close_race);
     ADD_TEST(unit_test, test_grow_mailbox_single_producer_order);
+    ADD_TEST(unit_test, test_grow_mailbox_rounds_capacity);
     ADD_TEST(unit_test, test_grow_mailbox_grows);
     ADD_TEST(unit_test, test_grow_mailbox_destroys_unpopped);
     ADD_TEST(unit_test, test_grow_mailbox_many_producers);
