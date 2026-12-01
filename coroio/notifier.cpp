@@ -48,11 +48,7 @@ std::array<int, 2> MakeNotifierFds() {
 }
 
 void WriteNotifierSignal(int fd) {
-#ifdef __linux__
-    const uint64_t signal = 1;
-#else
-    const uint8_t signal = 1;
-#endif
+    const TNotifierSignal signal = 1;
     for (;;) {
         const auto size = write(fd, &signal, sizeof(signal));
         if (size == static_cast<ssize_t>(sizeof(signal))) {
