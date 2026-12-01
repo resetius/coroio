@@ -892,8 +892,8 @@ void test_threaded_inbound_deferred_actor_systems() {
 
 // The I/O loop stops while clients write; then the inbound and the delivery are destroyed
 // with envelopes in the queue, and with V2 the reader goes before the blobs of its chunks.
-// Whether the actor side has emptied the queue by then is a matter of timing: at least one
-// iteration must destroy a queue that is not empty.
+// The actor side runs only when the test pumps its loop, so every third iteration, which
+// does not pump after the stop, destroys a queue that is not empty.
 template<typename TPoller, typename TReader>
 void test_threaded_inbound_stop_under_load() {
     int nonEmpty = 0;
@@ -903,12 +903,17 @@ void test_threaded_inbound_stop_under_load() {
         const auto recorder = setup.System.Register(std::make_unique<TRecorder>(record));
         TClients<TPoller> clients(setup.Address, {MakeStream(recorder, 0, 5000), MakeStream(recorder, 1, 5000)});
         const bool running = Pump(setup.Loop, [&] { return record.Received > size_t(100 + iteration * 200); });
+        // The last step may have emptied the queue; the clients still have megabytes to write
+        const bool handed = WaitUntil([&] { return setup.Delivery.QueuedBytes() > 0; });
         setup.Stop();
         // The actor side takes some of what was handed over before the stop
-        Pump(setup.Loop, [] { return false; }, std::chrono::milliseconds(iteration % 3));
+        if (iteration % 3) {
+            Pump(setup.Loop, [] { return false; }, std::chrono::milliseconds(iteration % 3));
+        }
         clients.Stop();
         nonEmpty += setup.Delivery.QueuedBytes() > 0;
         ASSERT_TRUE(running);
+        ASSERT_TRUE(handed);
         ASSERT_TRUE(record.Error.empty()) << record.Error;
     }
     ASSERT_GT(nonEmpty, 0);
