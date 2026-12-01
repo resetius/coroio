@@ -24,6 +24,11 @@ int TSocketBase<void>::Create(int domain, int type) {
     if (s == static_cast<decltype(s)>(-1)) {
         throw std::system_error(errno, std::generic_category(), "socket");
     }
+    SetCloseOnExec(s);
+    return Setup(s);
+}
+
+void TSocketBase<void>::SetCloseOnExec([[maybe_unused]] int s) {
 #if !defined(SOCK_CLOEXEC) && !defined(_WIN32)
     if (fcntl(s, F_SETFD, FD_CLOEXEC) < 0) {
         auto err = errno;
@@ -31,7 +36,6 @@ int TSocketBase<void>::Create(int domain, int type) {
         throw std::system_error(err, std::generic_category(), "fcntl");
     }
 #endif
-    return Setup(s);
 }
 
 int TSocketBase<void>::Setup(int s) {
