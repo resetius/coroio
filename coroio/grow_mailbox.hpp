@@ -149,6 +149,11 @@ private:
  * a pointer to a closed ring, and a level is allocated once, so no reclamation scheme
  * is needed. A mailbox that keeps up stays in one ring.
  *
+ * All rings together are smaller than twice the largest one. While a level opens, every
+ * producer that finds it without a ring allocates one, so that none waits for another,
+ * and all but one free theirs again: with P producers in `Push` at once, the memory
+ * briefly stays below P + 1 times the new ring.
+ *
  * `Push` may be called from any thread, `Pop` from one thread at a time. Values of one
  * producer are popped in the order it pushed them, and a push that happens before
  * another is popped first: the producers go to later rings only, and the consumer
