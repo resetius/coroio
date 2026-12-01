@@ -166,18 +166,8 @@ void TEPoll::Poll() {
             ReadyEvents_.emplace_back(TEvent{fd, TEvent::WRITE, ev.Write});
             ev.Write = {};
         }
-        // Errors and hang-ups, often reported together, wake every waiter once: an
-        // error that wakes nobody would be reported again on every call.
         if (OutEvents_[i].events & (EPOLLHUP | EPOLLRDHUP | EPOLLERR)) {
-            if (ev.Read) {
-                ReadyEvents_.emplace_back(TEvent{fd, TEvent::READ, ev.Read});
-            }
-            if (ev.Write) {
-                ReadyEvents_.emplace_back(TEvent{fd, TEvent::WRITE, ev.Write});
-            }
-            if (ev.RHup) {
-                ReadyEvents_.emplace_back(TEvent{fd, TEvent::RHUP, ev.RHup});
-            }
+            ReadyAll(fd, ev);
         }
     }
 
