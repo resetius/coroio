@@ -313,6 +313,27 @@ void test_grow_mailbox_destroys_unpopped() {
     ASSERT_EQ(live.load(), 0);
 }
 
+// The last ring is closed when it is full: every later push throws and leaves the value
+// with the caller, and the consumer still pops what was pushed
+void test_grow_mailbox_last_level() {
+    // Rings of 2, 4, 8 and 16
+    TGrowMailbox<std::unique_ptr<int>, 4> mailbox(2);
+    constexpr int capacity = 30;
+    for (int i = 0; i < capacity; ++i) {
+        mailbox.Push(std::make_unique<int>(i));
+    }
+    ASSERT_EQ(mailbox.Capacity(), 16u);
+    auto value = std::make_unique<int>(capacity);
+    ASSERT_THROW(mailbox.Push(std::move(value)), std::length_error);
+    ASSERT_EQ(*value, capacity);
+    for (int i = 0; i < capacity; ++i) {
+        ASSERT_EQ(**mailbox.Pop(), i);
+    }
+    ASSERT_FALSE(mailbox.Pop().has_value());
+    ASSERT_THROW(mailbox.Push(std::move(value)), std::length_error);
+    ASSERT_EQ(*value, capacity);
+}
+
 // The consumer pops while the producers fill rings, close them and open the next ones
 void test_grow_mailbox_many_producers() {
     constexpr int producerCount = 8;
@@ -381,6 +402,75 @@ void test_grow_mailbox_growth_race() {
         }
         ASSERT_TRUE(complete);
         ASSERT_TRUE(check.Ordered);
+        ASSERT_FALSE(mailbox.Pop().has_value());
+    }
+}
+
+namespace {
+
+// Every third value yields in its move, so a producer is often preempted between its
+// claim of a cell and its write
+struct TSlowMove {
+    explicit TSlowMove(uint64_t tag)
+        : Tag(tag)
+    { }
+
+    TSlowMove(TSlowMove&& other) noexcept
+        : Tag(other.Tag)
+    {
+        if (Tag % 3 == 0) {
+            std::this_thread::yield();
+        }
+    }
+
+    uint64_t Tag;
+};
+
+} // namespace
+
+// A push that happens before another is popped first. Each producer but the first pushes
+// its i-th value after the previous producer has pushed its own. The rounds are short and
+// start from fresh mailboxes, which close their rings most often.
+void test_grow_mailbox_causal_order() {
+    constexpr int producerCount = 3;
+    constexpr int perProducer = 50;
+    for (int iteration = 0; iteration < 500; ++iteration) {
+        TGrowMailbox<TSlowMove> mailbox(2);
+        std::array<std::atomic<int>, producerCount> pushed = {};
+        std::atomic<bool> start = false;
+        std::vector<std::thread> producers;
+        for (int p = 0; p < producerCount; ++p) {
+            producers.emplace_back([&, p] {
+                while (!start.load()) {
+                    std::this_thread::yield();
+                }
+                for (int i = 0; i < perProducer; ++i) {
+                    while (p > 0 && pushed[p - 1].load() <= i) {
+                        std::this_thread::yield();
+                    }
+                    mailbox.Push(TSlowMove(Tag(p, i)));
+                    pushed[p].store(i + 1);
+                }
+            });
+        }
+        TOrderCheck check(producerCount);
+        bool causal = true;
+        start.store(true);
+        const bool complete = WaitFor([&] {
+            while (auto value = mailbox.Pop()) {
+                const int producer = static_cast<int>(value->Tag >> 32);
+                const int seq = static_cast<int>(value->Tag & 0xffffffffu);
+                causal = causal && (producer == 0 || check.Next[producer - 1] > seq);
+                check.Take(value->Tag);
+            }
+            return check.Total == producerCount * perProducer;
+        });
+        for (auto& producer : producers) {
+            producer.join();
+        }
+        ASSERT_TRUE(complete);
+        ASSERT_TRUE(check.Ordered);
+        ASSERT_TRUE(causal);
         ASSERT_FALSE(mailbox.Pop().has_value());
     }
 }
@@ -814,8 +904,10 @@ int main(int argc, char* argv[]) {
     ADD_TEST(unit_test, test_grow_mailbox_rounds_capacity);
     ADD_TEST(unit_test, test_grow_mailbox_grows);
     ADD_TEST(unit_test, test_grow_mailbox_destroys_unpopped);
+    ADD_TEST(unit_test, test_grow_mailbox_last_level);
     ADD_TEST(unit_test, test_grow_mailbox_many_producers);
     ADD_TEST(unit_test, test_grow_mailbox_growth_race);
+    ADD_TEST(unit_test, test_grow_mailbox_causal_order);
 #ifndef _WIN32
     ADD_TEST(my_unit_poller, test_loop_thread_runs_coroutines);
     ADD_TEST(my_unit_poller, test_loop_thread_stop);
