@@ -152,8 +152,11 @@ public:
     /**
      * @brief Resumes the suspended coroutine `handle` on the loop thread. Any thread.
      *
-     * Call it from `await_suspend` to move a coroutine to this loop. A handle posted
-     * after the loop has stopped is not resumed; its owner destroys the coroutine.
+     * Call it from `await_suspend` to move a coroutine to this loop. A handle that the
+     * loop has not resumed when it stops stays suspended, like every coroutine of a
+     * stopped loop, and its owner destroys it after `Join()`. The TLoopThread does not
+     * destroy it, because the frame may belong to a `TFuture` that will. A detached
+     * coroutine has no owner and leaks then, so it must have run before `Stop()`.
      * With g++ 15 an eagerly started coroutine must not post itself from its first
      * suspension: its ramp still writes the frame after that `await_suspend` returns.
      */
