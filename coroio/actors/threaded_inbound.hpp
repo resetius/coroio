@@ -109,12 +109,12 @@ private:
                 co_await WaitForWork();
                 continue;
             }
-            auto& batch = **popped;
-            for (auto& envelope : batch.Envelopes) {
+            auto* batch = popped->get();
+            for (auto& envelope : batch->Envelopes) {
                 System_.Send(envelope.Sender, envelope.Recipient, envelope.MessageId, std::move(envelope.Blob));
             }
-            Queued_.fetch_sub(batch.Bytes, std::memory_order_relaxed);
-            delivered += batch.Bytes;
+            Queued_.fetch_sub(batch->Bytes, std::memory_order_relaxed);
+            delivered += batch->Bytes;
             // Not Yield(): resumed from a timer, it is resumed again in the same pass (issue 244)
             if (delivered >= MaxBytesBeforeYield) {
                 delivered = 0;
