@@ -14,7 +14,6 @@ set(SOURCES
   backends/poll.cpp
   backends/select.cpp
   backends/epoll.cpp
-  backends/uring.cpp
   backends/kqueue.cpp
   backends/iocp.cpp
   ws/ws.cpp
@@ -22,6 +21,13 @@ set(SOURCES
   http/httpd.cpp
   pipe/pipe.cpp
 )
+
+# Compile uring.cpp only when liburing is available. HAVE_URING is a stable
+# compile definition (part of the ccache hash), unlike __has_include which
+# can leave a stale empty object in the cache when the header appears later.
+if (URING_FOUND)
+  list(APPEND SOURCES backends/uring.cpp)
+endif ()
 
 if (WIN32)
   list(APPEND SOURCES
@@ -36,6 +42,9 @@ target_include_directories(coroio PUBLIC ${URING_INCLUDE_DIRS} ${OPENSSL_INCLUDE
 
 target_link_directories(coroio PUBLIC ${URING_LIBRARY_DIRS} ${OPENSSL_LIBRARY_DIRS})
 target_link_libraries(coroio PUBLIC ${URING_LIBRARIES} ${OPENSSL_LIBRARIES})
+if (URING_FOUND)
+  target_compile_definitions(coroio PUBLIC HAVE_URING=1)
+endif ()
 if (WIN32)
     target_link_libraries(coroio PUBLIC ws2_32)
 endif()

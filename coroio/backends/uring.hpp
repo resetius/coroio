@@ -1,7 +1,6 @@
 #pragma once
 
-#if __has_include(<liburing.h>)
-#define HAVE_URING
+#ifdef HAVE_URING
 
 #include <coroio/base.hpp>
 #include <coroio/completions.hpp>
