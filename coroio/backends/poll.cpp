@@ -121,8 +121,6 @@ void TPoll::Poll()
         throw std::system_error(errno, std::generic_category(), "poll");
     }
 
-    // Errors and hang-ups, often reported together, wake every waiter once: an
-    // error that wakes nobody would be reported again on every call.
 #ifdef __linux__
     constexpr short hangup = POLLHUP | POLLRDHUP | POLLERR;
 #else
@@ -137,15 +135,7 @@ void TPoll::Poll()
             ReadyEvents_.emplace_back(TEvent{(int)pev.fd, TEvent::WRITE, ev.Write}); ev.Write = {};
         }
         if (pev.revents & hangup) {
-            if (ev.Read) {
-                ReadyEvents_.emplace_back(TEvent{(int)pev.fd, TEvent::READ, ev.Read});
-            }
-            if (ev.Write) {
-                ReadyEvents_.emplace_back(TEvent{(int)pev.fd, TEvent::WRITE, ev.Write});
-            }
-            if (ev.RHup) {
-                ReadyEvents_.emplace_back(TEvent{(int)pev.fd, TEvent::RHUP, ev.RHup});
-            }
+            ReadyAll((int)pev.fd, ev);
         }
     }
 

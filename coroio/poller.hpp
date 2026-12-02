@@ -417,6 +417,19 @@ protected:
         }
         return TEvent{change.Fd, type, {}};
     }
+    /// Makes every waiter in @p ev ready. For errors and hang-ups, often reported together:
+    /// an error that wakes nobody would be reported again on every call.
+    void ReadyAll(int fd, const THandlePair& ev) {
+        if (ev.Read) {
+            ReadyEvents_.emplace_back(TEvent{fd, TEvent::READ, ev.Read});
+        }
+        if (ev.Write) {
+            ReadyEvents_.emplace_back(TEvent{fd, TEvent::WRITE, ev.Write});
+        }
+        if (ev.RHup) {
+            ReadyEvents_.emplace_back(TEvent{fd, TEvent::RHUP, ev.RHup});
+        }
+    }
     /// Closes the descriptor of a close change and clears the close, so a Poll() that throws and runs again closes it once.
     static void CloseDescriptor(TEvent& change) {
         NDetail::CloseDescriptor(change.Fd, change.Type & TEvent::CLOSE_FILE);
