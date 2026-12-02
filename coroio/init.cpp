@@ -36,27 +36,17 @@ TInitializer::TInitializer() {
     if (sock == INVALID_SOCKET) {
         throw std::runtime_error("Cannot initialize dummy socket");
     }
-    GUID guid = WSAID_CONNECTEX;
-    DWORD dwBytes = 0;
-    auto res = WSAIoctl(sock, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, sizeof(guid), &ConnectEx, sizeof(ConnectEx), &dwBytes, nullptr, nullptr);
-    if (res != 0) {
-        closesocket(sock);
-        throw std::runtime_error("Cannot query dummy socket");
-    }
-
-    guid = WSAID_ACCEPTEX;
-    res = WSAIoctl(sock, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, sizeof(guid), &AcceptEx, sizeof(AcceptEx), &dwBytes, nullptr, nullptr);
-    if (res != 0) {
-        closesocket(sock);
-        throw std::runtime_error("Cannot query dummy socket");
-    }
-
-    guid = WSAID_GETACCEPTEXSOCKADDRS;
-    res = WSAIoctl(sock, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, sizeof(guid), &GetAcceptExSockaddrs, sizeof(GetAcceptExSockaddrs), &dwBytes, nullptr, nullptr);
-    if (res != 0) {
-        closesocket(sock);
-        throw std::runtime_error("Cannot query dummy socket");
-    }
+    auto load = [sock](GUID guid, auto& function) {
+        DWORD dwBytes = 0;
+        auto res = WSAIoctl(sock, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, sizeof(guid), &function, sizeof(function), &dwBytes, nullptr, nullptr);
+        if (res != 0) {
+            closesocket(sock);
+            throw std::runtime_error("Cannot query dummy socket");
+        }
+    };
+    load(WSAID_CONNECTEX, ConnectEx);
+    load(WSAID_ACCEPTEX, AcceptEx);
+    load(WSAID_GETACCEPTEXSOCKADDRS, GetAcceptExSockaddrs);
 
     closesocket(sock);
 #endif
