@@ -147,6 +147,7 @@ class IActorRuntime {
 public:
     virtual ~IActorRuntime() = default;
 
+    /// `blob` is Near: a typed send to a remote actor has no `LocalMessage` drop and no `SerializeFarInplace` here yet.
     virtual void Send(TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob, TExecSite site) = 0;
     virtual TEvent Schedule(TTime when, TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob, TExecSite site) = 0;
     virtual void Cancel(TEvent event) = 0;
@@ -158,17 +159,20 @@ public:
     }
 
 protected:
-    // Only TActorSystem passes true: the context casts a single-threaded runtime to it.
-    explicit IActorRuntime(bool singleThread = false)
+    IActorRuntime() = default;
+
+private:
+    // Only TActorSystem can pass true: the context casts a single-threaded runtime to it.
+    explicit IActorRuntime(bool singleThread)
         : SingleThread_(singleThread)
     { }
 
-private:
     virtual void DeallocateActorContext(TActorContext* ptr) = 0;
 
-    bool SingleThread_;
+    bool SingleThread_ = false;
 
     friend class TActorContext;
+    friend class TActorSystem;
 };
 
 /**
@@ -400,7 +404,11 @@ private:
     // Sleep, Ask, async handlers and notifiers have no IActorRuntime path yet.
     TActorSystem* System() const;
 
-    // Payloads of typed messages that go through IActorRuntime; stateless like TActorSystem's.
+    // Out of line, so that the single-thread path of a typed send stays inlined in the handler.
+    template<typename T, typename... Args>
+    [[gnu::noinline]] void SendAsRuntime(TActorId from, TActorId to, Args&&... args);
+
+    // Near POD payloads, here and in TActorSystem; stateless. TODO: rewrite
     struct TPodAllocator {
         void* Acquire(size_t size) {
             return ::operator new(size);

@@ -347,6 +347,7 @@ public:
         }
     }
 
+private:
     // IActorRuntime: one thread has one site.
     void Send(TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob, TExecSite) override {
         Send(sender, recipient, messageId, std::move(blob));
@@ -360,7 +361,6 @@ public:
         return Register(std::move(actor));
     }
 
-private:
     void GcIterationSync();
     void ExecuteSync();
     void DrainReadyNodes();
@@ -476,16 +476,7 @@ private:
         co_return;
     }
 
-    // TODO: rewrite
-    struct TPodAllocator {
-        void* Acquire(size_t size) {
-            return ::operator new(size);
-        }
-
-        void Release(void* ptr) {
-            ::operator delete(ptr);
-        }
-    };
+    using TPodAllocator = TActorContext::TPodAllocator;
 
     TPodAllocator& GetPodAllocator() {
         return PodAllocator;
@@ -586,8 +577,13 @@ inline void TActorContext::SendAs(TActorId from, TActorId to, Args&&... args) {
     if (Runtime->SingleThread()) [[likely]] {
         System()->Send<T>(from, to, std::forward<Args>(args)...);
     } else {
-        SendAs(from, to, T::MessageId, SerializeNear<T>(PodAllocator, std::forward<Args>(args)...));
+        SendAsRuntime<T>(from, to, std::forward<Args>(args)...);
     }
+}
+
+template<typename T, typename... Args>
+void TActorContext::SendAsRuntime(TActorId from, TActorId to, Args&&... args) {
+    SendAs(from, to, T::MessageId, SerializeNear<T>(PodAllocator, std::forward<Args>(args)...));
 }
 
 template<typename T, typename... Args>

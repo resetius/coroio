@@ -495,6 +495,12 @@ private:
     }
 };
 
+struct TTextMessage {
+    static constexpr TMessageId MessageId = 411;
+    using LocalMessage = void;
+    std::string Text;
+};
+
 void test_actor_context_runtime_interface() {
     TAllocator alloc;
     TRecordingRuntime runtime;
@@ -513,16 +519,24 @@ void test_actor_context_runtime_interface() {
     auto event = ctx->Schedule<TValueMessage>(TClock::now(), other, to, 5);
     ctx->Cancel(event);
     ASSERT_EQ(ctx->Register(std::make_unique<TSingleShotActor>()), (TActorId{1, 200, 5}));
+    ctx->Send<TTextMessage>(to, "near");
+    ctx->Schedule<TTextMessage>(TClock::now(), other, to, "later");
     ctx.reset();
 
     const TActorId senders[] = {self, sender, other, self, other};
-    ASSERT_EQ(runtime.Sent.size(), 5);
+    ASSERT_EQ(runtime.Sent.size(), 7);
     for (int i = 0; i < 5; ++i) {
         ASSERT_EQ(runtime.Sent[i].Sender, senders[i]);
         ASSERT_EQ(runtime.Sent[i].Recipient, to);
         ASSERT_EQ(runtime.Sent[i].MessageId, TValueMessage::MessageId);
         ASSERT_EQ(DeserializeNear<TValueMessage>(runtime.Sent[i].Blob).Value, i + 1);
     }
+    // Non-POD payloads outlive the context that sent them
+    ASSERT_EQ(runtime.Sent[5].Sender, self);
+    ASSERT_EQ(runtime.Sent[5].MessageId, TTextMessage::MessageId);
+    ASSERT_EQ(DeserializeNear<TTextMessage>(runtime.Sent[5].Blob).Text, "near");
+    ASSERT_EQ(runtime.Sent[6].Sender, other);
+    ASSERT_EQ(DeserializeNear<TTextMessage>(runtime.Sent[6].Blob).Text, "later");
     ASSERT_EQ(runtime.Cancelled, (std::vector<unsigned>{7}));
     ASSERT_EQ(runtime.Registered.size(), 1);
     ASSERT_EQ(runtime.Deallocated, 1);
