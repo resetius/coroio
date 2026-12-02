@@ -69,6 +69,7 @@ void TIOCp::Throw(TOperation& op, int err, const std::error_category& category, 
 
 void TIOCp::Recv(int fd, void* buf, int size, TOperation& op)
 {
+    AssertOwnerThread();
     Prepare(op, fd);
     WSABUF recvBuf = {(ULONG)size, (char*)buf};
     DWORD flags = 0;
@@ -82,6 +83,7 @@ void TIOCp::Recv(int fd, void* buf, int size, TOperation& op)
 
 void TIOCp::Send(int fd, const void* buf, int size, TOperation& op)
 {
+    AssertOwnerThread();
     Prepare(op, fd);
     WSABUF sendBuf = {(ULONG)size, (char*)buf};
     DWORD outSize = 0;
@@ -94,6 +96,7 @@ void TIOCp::Send(int fd, const void* buf, int size, TOperation& op)
 
 void TIOCp::Accept(int fd, struct sockaddr* addr, socklen_t* len, TOperation& op)
 {
+    AssertOwnerThread();
     Prepare(op, fd);
     op.Addr = addr;
     op.Len = len;
@@ -130,6 +133,7 @@ void TIOCp::Accept(int fd, struct sockaddr* addr, socklen_t* len, TOperation& op
 
 void TIOCp::Connect(int fd, const sockaddr* addr, socklen_t len, TOperation& op)
 {
+    AssertOwnerThread();
     Prepare(op, fd);
     op.Connect = true;
 
@@ -238,6 +242,7 @@ void TIOCp::Rewind(TOperation& op, DWORD transferred)
 
 void TIOCp::Read(int fd, void* buf, int size, TOperation& op)
 {
+    AssertOwnerThread();
     Prepare(op, fd);
     op.Read = true;
     HANDLE h = StartFile(fd, size, op);
@@ -252,6 +257,7 @@ void TIOCp::Read(int fd, void* buf, int size, TOperation& op)
 
 void TIOCp::Write(int fd, const void* buf, int size, TOperation& op)
 {
+    AssertOwnerThread();
     Prepare(op, fd);
     HANDLE h = StartFile(fd, size, op);
     if (!h) {
@@ -268,11 +274,13 @@ void TIOCp::Register(int fd) {
 
 void TIOCp::Cancel(int fd)
 {
+    AssertOwnerThread();
     CancelIoEx((HANDLE)(SOCKET)fd, nullptr);
 }
 
 int TIOCp::Cancel(TOperation& op)
 {
+    AssertOwnerThread();
     op.Handle = {};
     if (Completions_.Drop(op)) {
         return op.Result;

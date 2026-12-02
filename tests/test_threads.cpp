@@ -891,6 +891,71 @@ void test_loop_thread_destroys_unstarted_tasks() {
 #define my_unit_poller(f) my_unit_test2(f, TSelect, TPoll)
 #endif
 
+#if !defined(_WIN32) && !defined(NDEBUG)
+
+// A poller is used only from its owner thread; a foreign thread aborts in Debug builds.
+template<typename TPoller>
+void test_poller_foreign_thread_aborts() {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    // A task that ran on the loop thread shows that the thread owns the poller
+    EXPECT_DEATH({
+        TLoopThread<TPoller> io;
+        std::atomic<bool> owned = false;
+        io.Submit([](std::atomic<bool>& owned) -> TFuture<void, TLazyDetachedPolicy> {
+            owned.store(true);
+            co_return;
+        }(owned));
+        io.Start();
+        ASSERT_TRUE(WaitFor([&] { return owned.load(); }));
+        io.Poller().AddTimer(TClock::now() + std::chrono::hours(1), {});
+    }, "other than its owner");
+    // The thread that calls TLoop::Loop() owns the poller
+    EXPECT_DEATH({
+        TLoop<TPoller> loop;
+        std::atomic<bool> owned = false;
+        std::atomic<bool> touched = false;
+        // Sets the flag in the first loop step, then ends the loop if the stranger survives
+        auto watch = [](TLoop<TPoller>& loop, std::atomic<bool>& owned, std::atomic<bool>& touched) -> TFuture<void> {
+            co_await loop.Poller().Yield();
+            owned.store(true);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!touched.load() && std::chrono::steady_clock::now() < deadline) {
+                co_await loop.Poller().Sleep(std::chrono::milliseconds(1));
+            }
+            loop.Stop();
+        }(loop, owned, touched);
+        std::thread stranger([&] {
+            WaitFor([&] { return owned.load(); });
+            loop.Poller().RemoveEvent(0, {});
+            touched.store(true);
+        });
+        loop.Loop();
+        stranger.join();
+    }, "other than its owner");
+}
+
+template<typename TPoller>
+void test_poller_owner_transfer() {
+    // Unowned: the creating thread may set up before Start()
+    TLoopThread<TPoller> io;
+    auto timer = io.Poller().AddTimer(TClock::now() + std::chrono::hours(1), {});
+    io.Start();
+    io.Stop();
+    io.Join();
+    // The loop thread has exited and released the poller: the owner thread may use it again
+    io.Poller().RemoveTimer(timer, TClock::now() + std::chrono::hours(1));
+    // A thread other than the creator may take an unowned poller over
+    TLoop<TPoller> loop;
+    std::thread other([&] {
+        loop.Poller().AddTimer(TClock::now() + std::chrono::hours(1), {});
+        loop.Poller().SetOwnerThread();
+        loop.Poller().ClearOwnerThread();
+    });
+    other.join();
+}
+
+#endif
+
 int main(int argc, char* argv[]) {
     TInitializer init;
 
@@ -917,6 +982,10 @@ int main(int argc, char* argv[]) {
     ADD_TEST(my_unit_poller, test_loop_thread_destroys_unstarted_tasks);
     ADD_TEST(my_unit_poller, test_grow_mailbox_wakes_consumer);
     ADD_TEST(my_unit_poller, test_grow_mailbox_stop_under_load);
+#ifndef NDEBUG
+    ADD_TEST(my_unit_poller, test_poller_foreign_thread_aborts);
+    ADD_TEST(my_unit_poller, test_poller_owner_transfer);
+#endif
 #endif
 
     return RUN_ALL_TESTS();

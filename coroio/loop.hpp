@@ -36,8 +36,20 @@ class TLoop {
 public:
     /**
      * @brief Runs the main loop until @ref Stop() is called.
+     *
+     * In Debug builds the calling thread owns the poller until `Loop()` returns:
+     * another thread that registers a wait or a timer fails an assertion.
      */
     void Loop() {
+        // The calling thread owns the poller while it loops, see TPollerBase::SetOwnerThread()
+        Poller_.SetOwnerThread();
+        struct TUnbind {
+            TPoller& Poller;
+            ~TUnbind()
+            {
+                Poller.ClearOwnerThread();
+            }
+        } unbind{Poller_};
         while (Running_) {
             Step();
         }
