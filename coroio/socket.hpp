@@ -617,6 +617,26 @@ protected:
     std::optional<TAddress> RemoteAddr_;
 };
 
+namespace NDetail {
+
+/// The result of a poller-driven read or write: a transient error is returned as a retry hint, others throw.
+inline int CheckDrivenResult(int ret) {
+    if (ret < 0) {
+        int err = -ret;
+#ifdef _WIN32
+        if (err == WSAEWOULDBLOCK || err == WSAEINTR || err == WSAEINPROGRESS) {
+#else
+        if (err == EINTR || err == EAGAIN || err == EINPROGRESS) {
+#endif
+            return ret; // retry hint
+        }
+        throw std::system_error(err, std::generic_category());
+    }
+    return ret;
+}
+
+} // namespace NDetail
+
 /**
  * @class TPollerDrivenSocket
  * @brief Socket type driven by the poller's implementation.
@@ -820,22 +840,7 @@ public:
             }
 
             auto await_resume() {
-                auto ret = op.Result;
-                if (ret < 0) {
-#ifdef _WIN32
-                    int err = -ret;
-                    if (err == WSAEWOULDBLOCK || err == WSAEINTR || err == WSAEINPROGRESS) {
-                        return ret; // retry hint
-                    }
-#else
-                    int err = -ret;
-                    if (err == EINTR || err == EAGAIN || err == EINPROGRESS) {
-                        return ret; // retry hint
-                    }
-#endif
-                    throw std::system_error(-ret, std::generic_category());
-                }
-                return ret;
+                return NDetail::CheckDrivenResult(op.Result);
             }
 
             T* poller;
@@ -874,22 +879,7 @@ public:
             }
 
             auto await_resume() {
-                auto ret = op.Result;
-                if (ret < 0) {
-#ifdef _WIN32
-                    int err = -ret;
-                    if (err == WSAEWOULDBLOCK || err == WSAEINTR || err == WSAEINPROGRESS) {
-                        return ret; // retry hint
-                    }
-#else
-                    int err = -ret;
-                    if (err == EINTR || err == EAGAIN || err == EINPROGRESS) {
-                        return ret; // retry hint
-                    }
-#endif
-                    throw std::system_error(-ret, std::generic_category());
-                }
-                return ret;
+                return NDetail::CheckDrivenResult(op.Result);
             }
 
             T* poller;
@@ -987,22 +977,7 @@ public:
             }
 
             auto await_resume() {
-                auto ret = op.Result;
-                if (ret < 0) {
-#ifdef _WIN32
-                    int err = -ret;
-                    if (err == WSAEWOULDBLOCK || err == WSAEINTR || err == WSAEINPROGRESS) {
-                        return ret; // retry hint
-                    }
-#else
-                    int err = -ret;
-                    if (err == EINTR || err == EAGAIN || err == EINPROGRESS) {
-                        return ret; // retry hint
-                    }
-#endif
-                    throw std::system_error(-ret, std::generic_category());
-                }
-                return ret;
+                return NDetail::CheckDrivenResult(op.Result);
             }
 
             T* poller;
@@ -1041,22 +1016,7 @@ public:
             }
 
             auto await_resume() {
-                auto ret = op.Result;
-                if (ret < 0) {
-#ifdef _WIN32
-                    int err = -ret;
-                    if (err == WSAEWOULDBLOCK || err == WSAEINTR || err == WSAEINPROGRESS) {
-                        return ret; // retry hint
-                    }
-#else
-                    int err = -ret;
-                    if (err == EINTR || err == EAGAIN || err == EINPROGRESS) {
-                        return ret; // retry hint
-                    }
-#endif
-                    throw std::system_error(-ret, std::generic_category());
-                }
-                return ret;
+                return NDetail::CheckDrivenResult(op.Result);
             }
 
             T* poller;
