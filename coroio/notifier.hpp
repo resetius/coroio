@@ -52,6 +52,13 @@ public:
 
 namespace NDetail {
 
+/// One wakeup signal: the counter of an eventfd on Linux, a byte of a pipe elsewhere.
+#ifdef __linux__
+using TNotifierSignal = uint64_t;
+#else
+using TNotifierSignal = uint8_t;
+#endif
+
 /// Creates the non-blocking wakeup descriptors: {read, write}. Both are the same eventfd on Linux.
 std::array<int, 2> MakeNotifierFds();
 
@@ -141,11 +148,7 @@ public:
             }
         } guard{*this};
 
-#ifdef __linux__
-        uint64_t signal;
-#else
-        uint8_t signal;
-#endif
+        NDetail::TNotifierSignal signal;
         for (;;) {
             const auto size = co_await Handle_.ReadSome(&signal, sizeof(signal));
             if (size == static_cast<decltype(size)>(sizeof(signal))) {
