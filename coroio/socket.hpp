@@ -70,6 +70,8 @@ protected:
      * @return A status code indicating success or failure.
      */
     int Setup(int s);
+    /// Makes a new socket close-on-exec where socket() and accept() cannot (no SOCK_CLOEXEC, e.g. macOS); closes it and throws on failure.
+    static void SetCloseOnExec(int s);
 
     TPollerBase* Poller_ = nullptr;
     int Fd_ = -1;
@@ -566,14 +568,7 @@ public:
 #endif
                     return std::unexpected(err);
                 }
-#if !defined(SOCK_CLOEXEC) && !defined(_WIN32)
-                // TODO: code duplicated in TSocketBase::Setup()
-                if (fcntl(clientfd, F_SETFD, FD_CLOEXEC) < 0) {
-                    auto err = errno;
-                    ::close(clientfd);
-                    throw std::system_error(err, std::generic_category(), "fcntl");
-                }
-#endif
+                SetCloseOnExec(clientfd);
 
                 return TSocket{TAddress{reinterpret_cast<sockaddr*>(&clientaddr[0]), len}, clientfd, *poller};
             }
