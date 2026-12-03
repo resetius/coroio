@@ -24,6 +24,9 @@
 #include <coroio/actors/output_buffer.hpp>
 #include <coroio/actors/queue.hpp>
 #include <coroio/actors/intrusive_list.hpp>
+#ifndef _WIN32
+#include <coroio/actors/pool_actorsystem.hpp>
+#endif
 
 #include "testlib.h"
 #include "perf.h"
@@ -149,6 +152,95 @@ private:
 std::unique_ptr<TTestEngine> MakeSingleThreadEngine() {
     return std::make_unique<TSingleThreadEngine>();
 }
+
+#ifndef _WIN32
+// The test body reaches the pool through IActorRuntime, as it reaches TActorSystem
+class TPoolOutside final : public IActorRuntime {
+public:
+    explicit TPoolOutside(TPoolActorSystem<TDefaultPoller>& system)
+        : IActorRuntime(nullptr, 1)
+        , System(system)
+    { }
+
+    using IActorRuntime::Send;
+    void Send(TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob) override {
+        System.Send(sender, recipient, messageId, std::move(blob));
+    }
+
+    TActorId Register(IActor::TPtr actor) override {
+        return System.Register(std::move(actor));
+    }
+
+    using IActorRuntime::Schedule;
+    NActors::TEvent Schedule(TTime, TActorId, TActorId, TMessageId, TBlob) override {
+        throw std::logic_error("the pool does not schedule yet");
+    }
+
+    void Cancel(NActors::TEvent) override {
+        throw std::logic_error("the pool does not schedule yet");
+    }
+
+private:
+    void AddPendingFuture(TLocalActorId, TFuture<void>&&) override {
+        throw std::logic_error("no handler runs here");
+    }
+
+    IOutputStream* RemoteStream(TActorId) override {
+        throw std::logic_error("the pool is local");
+    }
+
+    void DropLocalMessage(TActorId) override {
+        throw std::logic_error("the pool is local");
+    }
+
+    TPoolActorSystem<TDefaultPoller>& System;
+};
+
+class TPoolEngine final : public TTestEngine {
+public:
+    TPoolEngine()
+        : Pool(4)
+        , System(std::make_unique<TPoolActorSystem<TDefaultPoller>>(Pool))
+        , Outside(*System)
+    { }
+
+    ~TPoolEngine() override {
+        Pool.Stop();
+        Pool.Join();
+        // Before Outside: a blob left in a mailbox frees itself through the allocator of Outside
+        System.reset();
+    }
+
+    IActorRuntime& Runtime() override {
+        return Outside;
+    }
+
+    size_t ActorsSize() const override {
+        return System->ActorsSize();
+    }
+
+    void Serve() override {
+        Pool.Start();
+    }
+
+    bool RunUntil(const std::function<bool()>& ready, std::chrono::milliseconds timeout) override {
+        const auto deadline = TClock::now() + timeout;
+        while (!ready() && TClock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return ready();
+    }
+
+private:
+    TLoopPool<TDefaultPoller> Pool;
+    std::unique_ptr<TPoolActorSystem<TDefaultPoller>> System;
+    TPoolOutside Outside;
+};
+
+std::unique_ptr<TTestEngine> MakePoolEngine() {
+    return std::make_unique<TPoolEngine>();
+}
+#endif
 
 #ifndef _WIN32
 void test_actor_system_notifier_factory() {
@@ -697,6 +789,574 @@ void test_actors_on_another_runtime() {
     ASSERT_EQ(runtime.Scheduled[0].Sender, traveller);
     ASSERT_EQ(DeserializeNear<TValueMessage>(runtime.Scheduled[0].Blob).Value, 5);
     ASSERT_EQ(runtime.Cancelled, (std::vector<unsigned>{1}));
+}
+
+// Engine tests with synchronous actors that send from their handlers only: the single-thread
+// engine runs them as they are, and on the pool the same actors race across its loops.
+// The state a test reads is declared before its engine, so the loops stop before it dies.
+
+struct TBall {
+    static constexpr TMessageId MessageId = 430;
+    uint32_t Hits = 0;
+};
+
+// Returns the ball to its sender until it has been hit `Total` times
+class TBouncer : public IActor {
+public:
+    TBouncer(uint32_t total, std::vector<uint32_t>& hits)
+        : Total(total)
+        , Hits(hits)
+    { }
+
+    void Receive(TMessageId, TBlob blob, TActorContext::TPtr ctx) override {
+        const uint32_t hits = DeserializeNear<TBall>(blob).Hits;
+        Hits.push_back(hits);
+        if (hits < Total) {
+            ctx->Send<TBall>(ctx->Sender(), hits + 1);
+        } else {
+            ctx->Send<TPoison>(ctx->Sender());
+            ctx->Send<TPoison>(ctx->Self());
+        }
+    }
+
+    uint32_t Total;
+    std::vector<uint32_t>& Hits;
+};
+
+void test_sync_ping_pong(TEngineFactory makeEngine) {
+    constexpr uint32_t total = 20000;
+    std::vector<uint32_t> first;
+    std::vector<uint32_t> second;
+    auto engine = makeEngine();
+    auto& sys = engine->Runtime();
+    const auto a = sys.Register(std::make_unique<TBouncer>(total, first));
+    const auto b = sys.Register(std::make_unique<TBouncer>(total, second));
+    sys.Send<TBall>(b, a, 0u);
+    engine->Serve();
+    ASSERT_TRUE(engine->RunUntilIdle());
+    ASSERT_EQ(first.size() + second.size(), total + 1);
+    for (size_t i = 0; i < first.size(); ++i) {
+        ASSERT_EQ(first[i], 2 * i);
+    }
+    for (size_t i = 0; i < second.size(); ++i) {
+        ASSERT_EQ(second[i], 2 * i + 1);
+    }
+}
+
+struct TToken {
+    static constexpr TMessageId MessageId = 431;
+    uint32_t HopsLeft = 0;
+};
+
+struct TTokenDone {
+    static constexpr TMessageId MessageId = 432;
+};
+
+class TRingMember : public IActor {
+public:
+    TRingMember(size_t index, const std::vector<TActorId>& ring, TActorId collector, uint64_t& received)
+        : Index(index)
+        , Ring(ring)
+        , Collector(collector)
+        , Received(received)
+    { }
+
+    void Receive(TMessageId, TBlob blob, TActorContext::TPtr ctx) override {
+        ++Received;
+        const uint32_t hops = DeserializeNear<TToken>(blob).HopsLeft;
+        if (hops == 0) {
+            ctx->Send<TTokenDone>(Collector);
+        } else {
+            ctx->Send<TToken>(Ring[(Index + 1) % Ring.size()], hops - 1);
+        }
+    }
+
+    size_t Index;
+    const std::vector<TActorId>& Ring;
+    TActorId Collector;
+    uint64_t& Received;
+};
+
+class TTokenCollector : public IActor {
+public:
+    TTokenCollector(uint32_t expected, const std::vector<TActorId>& ring, uint32_t& done)
+        : Expected(expected)
+        , Ring(ring)
+        , Done(done)
+    { }
+
+    void Receive(TMessageId, TBlob, TActorContext::TPtr ctx) override {
+        if (++Done == Expected) {
+            for (auto member : Ring) {
+                ctx->Send<TPoison>(member);
+            }
+            ctx->Send<TPoison>(ctx->Self());
+        }
+    }
+
+    uint32_t Expected;
+    const std::vector<TActorId>& Ring;
+    uint32_t& Done;
+};
+
+// Many tokens go round a ring at once: on the pool the loops steal the members from each other
+void test_ring_of_actors(TEngineFactory makeEngine) {
+    constexpr size_t members = 64;
+    constexpr uint32_t tokens = 256;
+    constexpr uint32_t hops = 40;
+    std::vector<TActorId> ring(members);
+    std::vector<uint64_t> received(members);
+    uint32_t done = 0;
+    auto engine = makeEngine();
+    auto& sys = engine->Runtime();
+    const auto collector = sys.Register(std::make_unique<TTokenCollector>(tokens, ring, done));
+    for (size_t i = 0; i < members; ++i) {
+        ring[i] = sys.Register(std::make_unique<TRingMember>(i, ring, collector, received[i]));
+    }
+    for (uint32_t i = 0; i < tokens; ++i) {
+        sys.Send<TToken>(TActorId{}, ring[i % members], hops);
+    }
+    engine->Serve();
+    ASSERT_TRUE(engine->RunUntilIdle());
+    ASSERT_EQ(done, tokens);
+    uint64_t total = 0;
+    for (auto count : received) {
+        total += count;
+    }
+    ASSERT_EQ(total, uint64_t(tokens) * (hops + 1));
+}
+
+struct THello {
+    static constexpr TMessageId MessageId = 433;
+};
+
+struct TStartChildren {
+    static constexpr TMessageId MessageId = 434;
+};
+
+struct TLifecycle {
+    std::atomic<int> Unregistered = 0;
+    std::atomic<int> Early = 0;
+    int Hellos = 0;
+    int Pongs = 0;
+    int Disorder = 0;
+};
+
+class TChild : public IActor {
+public:
+    TChild(TActorId parent, TLifecycle& state)
+        : Parent(parent)
+        , State(state)
+    { }
+
+    void AfterRegister(TActorContext::TPtr ctx) override {
+        Started = true;
+        ctx->Send<THello>(Parent);
+    }
+
+    void Receive(TMessageId, TBlob, TActorContext::TPtr ctx) override {
+        if (!Started) {
+            ++State.Early;
+        }
+        ctx->Send<TPongMessage>(Parent);
+        ctx->Send<TPoison>(ctx->Self());
+    }
+
+    void BeforeUnregister(TActorContext::TPtr) override {
+        ++State.Unregistered;
+    }
+
+    TActorId Parent;
+    TLifecycle& State;
+    bool Started = false;
+};
+
+class TParent : public IActor {
+public:
+    TParent(int children, TLifecycle& state)
+        : Children(children)
+        , State(state)
+    { }
+
+    void Receive(TMessageId messageId, TBlob, TActorContext::TPtr ctx) override {
+        if (messageId == TStartChildren::MessageId) {
+            for (int i = 0; i < Children; ++i) {
+                // The ping may come first: AfterRegister still runs before it
+                const auto child = ctx->Register(std::make_unique<TChild>(ctx->Self(), State));
+                ctx->Send<TPingMessage>(child);
+            }
+        } else if (messageId == THello::MessageId) {
+            ++State.Hellos;
+        } else if (messageId == TPongMessage::MessageId) {
+            // A child says hello in AfterRegister, before its pong
+            if (State.Hellos < ++State.Pongs) {
+                ++State.Disorder;
+            }
+            if (State.Pongs == Children) {
+                ctx->Send<TPoison>(ctx->Self());
+            }
+        }
+    }
+
+    void BeforeUnregister(TActorContext::TPtr) override {
+        ++State.Unregistered;
+    }
+
+    int Children;
+    TLifecycle& State;
+};
+
+// AfterRegister runs once, before the first message; BeforeUnregister runs once, on TPoison
+void test_actor_lifecycle(TEngineFactory makeEngine) {
+    constexpr int children = 500;
+    TLifecycle state;
+    auto engine = makeEngine();
+    auto& sys = engine->Runtime();
+    const auto parent = sys.Register(std::make_unique<TParent>(children, state));
+    sys.Send<TStartChildren>(parent, parent);
+    engine->Serve();
+    ASSERT_TRUE(engine->RunUntilIdle());
+    ASSERT_EQ(state.Hellos, children);
+    ASSERT_EQ(state.Pongs, children);
+    ASSERT_EQ(state.Disorder, 0);
+    ASSERT_EQ(state.Early.load(), 0);
+    ASSERT_EQ(state.Unregistered.load(), children + 1);
+}
+
+struct TSeqMessage {
+    static constexpr TMessageId MessageId = 435;
+    uint32_t Sender = 0;
+    uint32_t Seq = 0;
+};
+
+struct TTick {
+    static constexpr TMessageId MessageId = 436;
+};
+
+// Sends `Total` numbered messages to `Target`, a burst per tick, so that the bursts of several senders interleave
+class TBurstSender : public IActor {
+public:
+    TBurstSender(uint32_t index, uint32_t total, TActorId target)
+        : Index(index)
+        , Total(total)
+        , Target(target)
+    { }
+
+    void Receive(TMessageId, TBlob, TActorContext::TPtr ctx) override {
+        for (uint32_t i = 0; i < 16 && Next < Total; ++i) {
+            ctx->Send<TSeqMessage>(Target, Index, Next++);
+        }
+        ctx->Send(ctx->Self(), Next < Total ? TTick::MessageId : TPoison::MessageId, TBlob{});
+    }
+
+    uint32_t Index;
+    uint32_t Total;
+    TActorId Target;
+    uint32_t Next = 0;
+};
+
+struct THotState {
+    std::atomic<bool> Busy = false;
+    std::atomic<int> Overlaps = 0;
+    std::vector<uint32_t> NextSeq;
+    int Disorder = 0;
+    uint32_t Received = 0;
+};
+
+class THotReceiver : public IActor {
+public:
+    THotReceiver(uint32_t expected, THotState& state)
+        : Expected(expected)
+        , State(state)
+    { }
+
+    void Receive(TMessageId, TBlob blob, TActorContext::TPtr ctx) override {
+        if (State.Busy.exchange(true, std::memory_order_acquire)) {
+            ++State.Overlaps;
+        }
+        const auto message = DeserializeNear<TSeqMessage>(blob);
+        if (message.Seq != State.NextSeq[message.Sender]) {
+            ++State.Disorder;
+        }
+        State.NextSeq[message.Sender] = message.Seq + 1;
+        // A wider window for a second handler of this actor, if one ever ran at the same time
+        for (int i = 0; i < 32; ++i) {
+            Spin = i;
+        }
+        State.Busy.store(false, std::memory_order_release);
+        if (++State.Received == Expected) {
+            ctx->Send<TPoison>(ctx->Self());
+        }
+    }
+
+    uint32_t Expected;
+    THotState& State;
+    volatile int Spin = 0;
+};
+
+// Senders on different loops flood one actor: one handler at a time, and each sender's messages in order
+void test_one_handler_at_a_time_and_sender_fifo(TEngineFactory makeEngine) {
+    constexpr uint32_t senders = 8;
+    constexpr uint32_t perSender = 4000;
+    THotState state;
+    state.NextSeq.resize(senders);
+    auto engine = makeEngine();
+    auto& sys = engine->Runtime();
+    const auto receiver = sys.Register(std::make_unique<THotReceiver>(senders * perSender, state));
+    for (uint32_t i = 0; i < senders; ++i) {
+        const auto sender = sys.Register(std::make_unique<TBurstSender>(i, perSender, receiver));
+        sys.Send<TTick>(sender, sender);
+    }
+    engine->Serve();
+    ASSERT_TRUE(engine->RunUntilIdle());
+    ASSERT_EQ(state.Received, senders * perSender);
+    ASSERT_EQ(state.Overlaps.load(), 0);
+    ASSERT_EQ(state.Disorder, 0);
+}
+
+struct TFirstLink {
+    static constexpr TMessageId MessageId = 437;
+    uint32_t Chain = 0;
+    uint32_t Seq = 0;
+};
+
+struct TRelayLink {
+    static constexpr TMessageId MessageId = 438;
+    uint32_t Chain = 0;
+    uint32_t Seq = 0;
+};
+
+struct TSecondLink {
+    static constexpr TMessageId MessageId = 439;
+    uint32_t Chain = 0;
+    uint32_t Seq = 0;
+};
+
+// On a tick, sends m1 to the sink and then m2 to its relay, a burst at a time
+class TCausalSource : public IActor {
+public:
+    TCausalSource(uint32_t chain, uint32_t total, TActorId relay, TActorId sink)
+        : Chain(chain)
+        , Total(total)
+        , Relay(relay)
+        , Sink(sink)
+    { }
+
+    void Receive(TMessageId, TBlob, TActorContext::TPtr ctx) override {
+        for (uint32_t i = 0; i < 8 && Next < Total; ++i, ++Next) {
+            ctx->Send<TFirstLink>(Sink, Chain, Next);
+            ctx->Send<TRelayLink>(Relay, Chain, Next);
+        }
+        ctx->Send(ctx->Self(), Next < Total ? TTick::MessageId : TPoison::MessageId, TBlob{});
+    }
+
+    uint32_t Chain;
+    uint32_t Total;
+    TActorId Relay;
+    TActorId Sink;
+    uint32_t Next = 0;
+};
+
+// On m2, sends m3 to the sink: the sink must have m1 by then
+class TCausalRelay : public IActor {
+public:
+    TCausalRelay(uint32_t total, TActorId sink)
+        : Total(total)
+        , Sink(sink)
+    { }
+
+    void Receive(TMessageId, TBlob blob, TActorContext::TPtr ctx) override {
+        const auto link = DeserializeNear<TRelayLink>(blob);
+        ctx->Send<TSecondLink>(Sink, link.Chain, link.Seq);
+        if (link.Seq + 1 == Total) {
+            ctx->Send<TPoison>(ctx->Self());
+        }
+    }
+
+    uint32_t Total;
+    TActorId Sink;
+};
+
+struct TCausalState {
+    std::vector<uint32_t> FirstSeen;
+    uint32_t Seconds = 0;
+    int Violations = 0;
+    int Disorder = 0;
+};
+
+class TCausalSink : public IActor {
+public:
+    TCausalSink(uint32_t expected, TCausalState& state)
+        : Expected(expected)
+        , State(state)
+    { }
+
+    void Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx) override {
+        if (messageId == TFirstLink::MessageId) {
+            const auto link = DeserializeNear<TFirstLink>(blob);
+            if (State.FirstSeen[link.Chain] != link.Seq) {
+                ++State.Disorder;
+            }
+            State.FirstSeen[link.Chain] = link.Seq + 1;
+            return;
+        }
+        const auto link = DeserializeNear<TSecondLink>(blob);
+        if (State.FirstSeen[link.Chain] <= link.Seq) {
+            ++State.Violations;
+        }
+        if (++State.Seconds == Expected) {
+            ctx->Send<TPoison>(ctx->Self());
+        }
+    }
+
+    uint32_t Expected;
+    TCausalState& State;
+};
+
+// A sends m1 to C and then m2 to B, and B on m2 sends m3 to C: C gets m1 before m3
+void test_causal_order(TEngineFactory makeEngine) {
+    constexpr uint32_t chains = 6;
+    constexpr uint32_t perChain = 3000;
+    TCausalState state;
+    state.FirstSeen.resize(chains);
+    auto engine = makeEngine();
+    auto& sys = engine->Runtime();
+    const auto sink = sys.Register(std::make_unique<TCausalSink>(chains * perChain, state));
+    for (uint32_t chain = 0; chain < chains; ++chain) {
+        const auto relay = sys.Register(std::make_unique<TCausalRelay>(perChain, sink));
+        const auto source = sys.Register(std::make_unique<TCausalSource>(chain, perChain, relay, sink));
+        sys.Send<TTick>(source, source);
+    }
+    engine->Serve();
+    ASSERT_TRUE(engine->RunUntilIdle());
+    ASSERT_EQ(state.Seconds, chains * perChain);
+    ASSERT_EQ(state.Disorder, 0);
+    ASSERT_EQ(state.Violations, 0);
+}
+
+struct TStamp {
+    static constexpr TMessageId MessageId = 440;
+    TActorId Target;
+};
+
+struct TVictimGone {
+    static constexpr TMessageId MessageId = 441;
+};
+
+struct TNewVictim {
+    static constexpr TMessageId MessageId = 442;
+    TActorId Victim;
+};
+
+struct TChurnState {
+    std::atomic<int> Misdelivered = 0;
+    std::atomic<int> Stamped = 0;
+    int Reused = 0;
+};
+
+// Counts the stamps it gets; a stamp for another id means a stale message reached it
+class TVictim : public IActor {
+public:
+    TVictim(TActorId manager, TChurnState& state)
+        : Manager(manager)
+        , State(state)
+    { }
+
+    void Receive(TMessageId, TBlob blob, TActorContext::TPtr ctx) override {
+        if (DeserializeNear<TStamp>(blob).Target != ctx->Self()) {
+            ++State.Misdelivered;
+        } else {
+            ++State.Stamped;
+        }
+    }
+
+    void BeforeUnregister(TActorContext::TPtr ctx) override {
+        ctx->Send<TVictimGone>(Manager);
+    }
+
+    TActorId Manager;
+    TChurnState& State;
+};
+
+// Stamps every new victim and, again, the one before it, which is dead by then or dies meanwhile
+class THammer : public IActor {
+public:
+    void Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx) override {
+        if (messageId == TPoison::MessageId) {
+            return;
+        }
+        const auto victim = DeserializeNear<TNewVictim>(blob).Victim;
+        for (int i = 0; i < 4; ++i) {
+            if (Previous) {
+                ctx->Send<TStamp>(Previous, Previous);
+            }
+            ctx->Send<TStamp>(victim, victim);
+        }
+        Previous = victim;
+    }
+
+    TActorId Previous;
+};
+
+// Registers a victim when the previous one is gone, so that its slot is free for the next one,
+// stamps it, tells the hammers, and poisons it at once
+class TChurnManager : public IActor {
+public:
+    TChurnManager(int rounds, const std::vector<TActorId>& hammers, TChurnState& state)
+        : Rounds(rounds)
+        , Hammers(hammers)
+        , State(state)
+    { }
+
+    void Receive(TMessageId, TBlob, TActorContext::TPtr ctx) override {
+        if (Round == Rounds) {
+            for (auto hammer : Hammers) {
+                ctx->Send<TPoison>(hammer);
+            }
+            ctx->Send<TPoison>(ctx->Self());
+            return;
+        }
+        ++Round;
+        const auto victim = ctx->Register(std::make_unique<TVictim>(ctx->Self(), State));
+        if (Previous) {
+            if (Previous.ActorId() == victim.ActorId()) {
+                ++State.Reused;
+            }
+            // Stale: the cookie of the old actor keeps it from the new one
+            ctx->Send<TStamp>(Previous, Previous);
+        }
+        ctx->Send<TStamp>(victim, victim);
+        for (auto hammer : Hammers) {
+            ctx->Send<TNewVictim>(hammer, victim);
+        }
+        ctx->Send<TPoison>(victim);
+        Previous = victim;
+    }
+
+    int Rounds;
+    const std::vector<TActorId>& Hammers;
+    TChurnState& State;
+    int Round = 0;
+    TActorId Previous;
+};
+
+// Slots are reused while messages to their previous actors are still being sent
+void test_slot_reuse_under_sends(TEngineFactory makeEngine) {
+    constexpr int rounds = 2000;
+    TChurnState state;
+    std::vector<TActorId> hammers(3);
+    auto engine = makeEngine();
+    auto& sys = engine->Runtime();
+    for (auto& hammer : hammers) {
+        hammer = sys.Register(std::make_unique<THammer>());
+    }
+    const auto manager = sys.Register(std::make_unique<TChurnManager>(rounds, hammers, state));
+    sys.Send<TTick>(manager, manager);
+    engine->Serve();
+    ASSERT_TRUE(engine->RunUntilIdle());
+    ASSERT_EQ(state.Misdelivered.load(), 0);
+    ASSERT_GE(state.Stamped.load(), rounds);
+    ASSERT_GT(state.Reused, 0);
 }
 
 struct TEmptyMessage {
@@ -2912,6 +3572,7 @@ void test_intrusive_list_stale_tag() {
 #define TEST_SUITE_NAME "test_actors"
 #define unit_test_prestate(f, s) RegisterTest(TEST_SUITE_NAME, #f, [s]() { f(s); })
 #define engine_test(f) RegisterTest(TEST_SUITE_NAME, #f, [] { f(MakeSingleThreadEngine); })
+#define pool_engine_test(f) RegisterTest(TEST_SUITE_NAME, #f "_pool", [] { f(MakePoolEngine); })
 
 int main(int argc, char** argv) {
     TInitializer init;
@@ -2954,6 +3615,21 @@ int main(int argc, char** argv) {
     ADD_TEST(engine_test, test_system_destroyed_while_handler_sleeps);
     ADD_TEST(engine_test, test_actor_context_register_schedule_cancel);
     ADD_TEST(unit_test, test_actors_on_another_runtime);
+    ADD_TEST(engine_test, test_sync_ping_pong);
+    ADD_TEST(engine_test, test_ring_of_actors);
+    ADD_TEST(engine_test, test_actor_lifecycle);
+    ADD_TEST(engine_test, test_one_handler_at_a_time_and_sender_fifo);
+    ADD_TEST(engine_test, test_causal_order);
+    ADD_TEST(engine_test, test_slot_reuse_under_sends);
+#ifndef _WIN32
+    // The other engine tests come to the pool with handlers that suspend and with Schedule
+    ADD_TEST(pool_engine_test, test_sync_ping_pong);
+    ADD_TEST(pool_engine_test, test_ring_of_actors);
+    ADD_TEST(pool_engine_test, test_actor_lifecycle);
+    ADD_TEST(pool_engine_test, test_one_handler_at_a_time_and_sender_fifo);
+    ADD_TEST(pool_engine_test, test_causal_order);
+    ADD_TEST(pool_engine_test, test_slot_reuse_under_sends);
+#endif
     ADD_TEST(unit_test, test_serialize_zero_size);
     ADD_TEST(unit_test, test_serialize_pod);
     ADD_TEST(unit_test, test_serialize_non_pod);
