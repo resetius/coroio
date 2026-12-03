@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <mutex>
 #include <random>
 #include <stddef.h>
@@ -92,6 +93,58 @@ void test_actor_id_hash() {
     ASSERT_EQ(actors.count(actor), 0);
 }
 
+// The engine a test runs its actors on. Engine tests take its factory as a value, so one
+// test body runs on every engine.
+class TTestEngine {
+public:
+    virtual ~TTestEngine() = default;
+    /// Register, Send, Schedule and Cancel of the test body go here.
+    virtual IActorRuntime& Runtime() = 0;
+    virtual size_t ActorsSize() const = 0;
+    /// Starts delivering messages.
+    virtual void Serve() = 0;
+    /// Runs the engine until `ready()` holds or `timeout` passes; returns `ready()`.
+    virtual bool RunUntil(const std::function<bool()>& ready, std::chrono::milliseconds timeout = std::chrono::seconds(30)) = 0;
+};
+
+using TEngineFactory = std::unique_ptr<TTestEngine> (*)();
+
+class TSingleThreadEngine final : public TTestEngine {
+public:
+    TSingleThreadEngine() {
+        // Steps return often enough to check the deadline of RunUntil
+        Loop.Poller().SetMaxDuration(std::chrono::milliseconds(1));
+    }
+
+    IActorRuntime& Runtime() override {
+        return System;
+    }
+
+    size_t ActorsSize() const override {
+        return System.ActorsSize();
+    }
+
+    void Serve() override {
+        System.Serve();
+    }
+
+    bool RunUntil(const std::function<bool()>& ready, std::chrono::milliseconds timeout) override {
+        const auto deadline = TClock::now() + timeout;
+        while (!ready() && TClock::now() < deadline) {
+            Loop.Step();
+        }
+        return ready();
+    }
+
+private:
+    TLoop<TDefaultPoller> Loop;
+    TActorSystem System{&Loop.Poller()};
+};
+
+std::unique_ptr<TTestEngine> MakeSingleThreadEngine() {
+    return std::make_unique<TSingleThreadEngine>();
+}
+
 #ifndef _WIN32
 void test_actor_system_notifier_factory() {
     TLoop<TDefaultPoller> loop;
@@ -150,23 +203,19 @@ private:
     TNotifierActorState& State_;
 };
 
-void test_actor_context_notifier_factory() {
-    TLoop<TDefaultPoller> loop;
-    loop.Poller().SetMaxDuration(std::chrono::milliseconds(1));
+void test_actor_context_notifier_factory(TEngineFactory makeEngine) {
+    auto engine = makeEngine();
+    auto& system = engine->Runtime();
+    // After the engine: the notifiers die before the poller
     TNotifierActorState first;
     TNotifierActorState second;
-    TActorSystem system(&loop.Poller());
     const auto firstId = system.Register(std::make_unique<TNotifierActor>(first));
     const auto secondId = system.Register(std::make_unique<TNotifierActor>(second));
     system.Send(firstId, firstId, 100, TBlob{});
     system.Send(secondId, secondId, 100, TBlob{});
-    system.Serve();
+    engine->Serve();
     auto stepUntil = [&](auto ready) {
-        const auto deadline = TClock::now() + std::chrono::seconds(5);
-        while (!ready() && TClock::now() < deadline) {
-            loop.Step();
-        }
-        ASSERT_TRUE(ready());
+        ASSERT_TRUE(engine->RunUntil(ready, std::chrono::seconds(5)));
     };
     ASSERT_NO_FATAL_FAILURE(stepUntil([&] { return first.Waiting && second.Waiting; }));
     std::thread firstProducer([&] {
@@ -176,14 +225,14 @@ void test_actor_context_notifier_factory() {
         }
     });
     firstProducer.join();
-    ASSERT_NO_FATAL_FAILURE(stepUntil([&] { return first.Observed == 42 && system.ActorsSize() == 1; }));
+    ASSERT_NO_FATAL_FAILURE(stepUntil([&] { return first.Observed == 42 && engine->ActorsSize() == 1; }));
     ASSERT_EQ(second.Observed, 0);
     std::thread secondProducer([&] {
         second.Payload = 17;
         second.Notifier->Notify();
     });
     secondProducer.join();
-    ASSERT_NO_FATAL_FAILURE(stepUntil([&] { return second.Observed == 17 && system.ActorsSize() == 0; }));
+    ASSERT_NO_FATAL_FAILURE(stepUntil([&] { return second.Observed == 17 && engine->ActorsSize() == 0; }));
 }
 #endif
 
@@ -265,10 +314,9 @@ class TResponderActor : public ICoroActor {
     }
 };
 
-void test_ping_pong() {
-    TLoop<TDefaultPoller> loop;
-
-    TActorSystem actorSystem(&loop.Poller());
+void test_ping_pong(TEngineFactory makeEngine) {
+    auto engine = makeEngine();
+    auto& actorSystem = engine->Runtime();
 
     auto pingActorId = actorSystem.Register(std::move(std::make_unique<TPingActor>()));
     auto pongActorId = actorSystem.Register(std::move(std::make_unique<TPongActor>()));
@@ -277,17 +325,14 @@ void test_ping_pong() {
 
     actorSystem.Send<TPingMessage>(pingActorId, pongActorId);
 
-    actorSystem.Serve();
+    engine->Serve();
 
-    while (actorSystem.ActorsSize() > 0) {
-        loop.Step();
-    }
+    ASSERT_TRUE(engine->RunUntil([&] { return engine->ActorsSize() == 0; }));
 }
 
-void test_ask_respond() {
-    TLoop<TDefaultPoller> loop;
-
-    TActorSystem actorSystem(&loop.Poller());
+void test_ask_respond(TEngineFactory makeEngine) {
+    auto engine = makeEngine();
+    auto& actorSystem = engine->Runtime();
 
     auto askerActorId = actorSystem.Register(std::move(std::make_unique<TAskerActor>()));
     auto responderActorId = actorSystem.Register(std::move(std::make_unique<TResponderActor>()));
@@ -296,11 +341,9 @@ void test_ask_respond() {
 
     actorSystem.Send<TPingMessage>(responderActorId, askerActorId);
 
-    actorSystem.Serve();
+    engine->Serve();
 
-    while (actorSystem.ActorsSize() > 0) {
-        loop.Step();
-    }
+    ASSERT_TRUE(engine->RunUntil([&] { return engine->ActorsSize() == 0; }));
 }
 
 struct TAsyncWork { static constexpr TMessageId MessageId = 400; };
@@ -331,9 +374,9 @@ struct TAsyncBoss : IBehaviorActor, TBehavior<TAsyncBoss, TAsyncGo, TAsyncDone> 
 
 // Async handlers of several actors serving one sender must all complete:
 // the pending future belongs to the receiving actor, not to the sender.
-void test_async_handler_scatter_gather() {
-    TLoop<TDefaultPoller> loop;
-    TActorSystem actorSystem(&loop.Poller());
+void test_async_handler_scatter_gather(TEngineFactory makeEngine) {
+    auto engine = makeEngine();
+    auto& actorSystem = engine->Runtime();
 
     std::vector<TActorId> workers;
     for (int i = 0; i < 4; ++i) {
@@ -342,12 +385,9 @@ void test_async_handler_scatter_gather() {
     int done = 0;
     auto boss = actorSystem.Register(std::make_unique<TAsyncBoss>(workers, done));
     actorSystem.Send<TAsyncGo>(boss, boss);
-    actorSystem.Serve();
+    engine->Serve();
 
-    const auto until = TClock::now() + std::chrono::milliseconds(200);
-    while (TClock::now() < until && done < 4) {
-        loop.Step();
-    }
+    engine->RunUntil([&] { return done == 4; }, std::chrono::milliseconds(200));
     ASSERT_EQ(done, 4);
 }
 
@@ -360,10 +400,9 @@ public:
     }
 };
 
-void test_schedule() {
-    TLoop<TDefaultPoller> loop;
-
-    TActorSystem actorSystem(&loop.Poller());
+void test_schedule(TEngineFactory makeEngine) {
+    auto engine = makeEngine();
+    auto& actorSystem = engine->Runtime();
 
     auto pingActorId = actorSystem.Register(std::move(std::make_unique<TSingleShotActor>()));
     std::cerr << "PingActor: " << pingActorId.ToString() << "\n";
@@ -371,22 +410,19 @@ void test_schedule() {
     auto now = std::chrono::steady_clock::now();
     auto later = now + std::chrono::milliseconds(1000);
 
-    actorSystem.Serve();
+    engine->Serve();
     actorSystem.Schedule<TPingMessage>(later, pingActorId, pingActorId);
 
-    while (actorSystem.ActorsSize() > 0) {
-        loop.Step();
-    }
+    ASSERT_TRUE(engine->RunUntil([&] { return engine->ActorsSize() == 0; }));
 
     auto elapsed = std::chrono::steady_clock::now() - now;
     std::cerr << "Elapsed time: " << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms\n";
     ASSERT_TRUE(elapsed >= std::chrono::milliseconds(1000));
 }
 
-void test_schedule_cancel() {
-    TLoop<TDefaultPoller> loop;
-
-    TActorSystem actorSystem(&loop.Poller());
+void test_schedule_cancel(TEngineFactory makeEngine) {
+    auto engine = makeEngine();
+    auto& actorSystem = engine->Runtime();
 
     auto pingActorId = actorSystem.Register(std::move(std::make_unique<TSingleShotActor>()));
     std::cerr << "PingActor: " << pingActorId.ToString() << "\n";
@@ -394,16 +430,14 @@ void test_schedule_cancel() {
     auto now = std::chrono::steady_clock::now();
     auto later = now + std::chrono::milliseconds(1000);
 
-    actorSystem.Serve();
+    engine->Serve();
     auto timer = actorSystem.Schedule<TPingMessage>(later, pingActorId, pingActorId);
     actorSystem.Cancel(timer);
     later = now + std::chrono::milliseconds(10);
 
     actorSystem.Schedule<TPingMessage>(later, pingActorId, pingActorId);
 
-    while (actorSystem.ActorsSize() > 0) {
-        loop.Step();
-    }
+    ASSERT_TRUE(engine->RunUntil([&] { return engine->ActorsSize() == 0; }));
 
     auto elapsed = std::chrono::steady_clock::now() - now;
     std::cerr << "Elapsed time: " << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms\n";
@@ -426,18 +460,14 @@ public:
 
 // The frame of a suspended handler frees its context when the system is destroyed:
 // the context arena must still be alive then (a use-after-free under ASan otherwise).
-void test_system_destroyed_while_handler_sleeps() {
-    TLoop<TDefaultPoller> loop;
+void test_system_destroyed_while_handler_sleeps(TEngineFactory makeEngine) {
     bool asleep = false;
-    {
-        TActorSystem actorSystem(&loop.Poller());
-        auto sleeper = actorSystem.Register(std::make_unique<TSleeper>(asleep));
-        actorSystem.Send<TPingMessage>(sleeper, sleeper);
-        actorSystem.Serve();
-        while (!asleep) {
-            loop.Step();
-        }
-    }
+    auto engine = makeEngine();
+    auto& actorSystem = engine->Runtime();
+    auto sleeper = actorSystem.Register(std::make_unique<TSleeper>(asleep));
+    actorSystem.Send<TPingMessage>(sleeper, sleeper);
+    engine->Serve();
+    ASSERT_TRUE(engine->RunUntil([&] { return asleep; }));
 }
 
 struct TValueMessage {
@@ -480,16 +510,14 @@ public:
     std::vector<int>& Values;
 };
 
-void test_actor_context_register_schedule_cancel() {
-    TLoop<TDefaultPoller> loop;
-    TActorSystem actorSystem(&loop.Poller());
+void test_actor_context_register_schedule_cancel(TEngineFactory makeEngine) {
+    auto engine = makeEngine();
+    auto& actorSystem = engine->Runtime();
     std::vector<int> values;
     auto user = actorSystem.Register(std::make_unique<TRuntimeUser>(values));
     actorSystem.Send<TValueMessage>(user, user);
-    actorSystem.Serve();
-    while (actorSystem.ActorsSize() > 0) {
-        loop.Step();
-    }
+    engine->Serve();
+    ASSERT_TRUE(engine->RunUntil([&] { return engine->ActorsSize() == 0; }));
     ASSERT_EQ(values, (std::vector<int>{1, 3}));
 }
 
@@ -2878,6 +2906,7 @@ void test_intrusive_list_stale_tag() {
 
 #define TEST_SUITE_NAME "test_actors"
 #define unit_test_prestate(f, s) RegisterTest(TEST_SUITE_NAME, #f, [s]() { f(s); })
+#define engine_test(f) RegisterTest(TEST_SUITE_NAME, #f, [] { f(MakeSingleThreadEngine); })
 
 int main(int argc, char** argv) {
     TInitializer init;
@@ -2910,15 +2939,15 @@ int main(int argc, char** argv) {
     ADD_TEST(unit_test, test_actor_id_hash);
 #ifndef _WIN32
     ADD_TEST(unit_test, test_actor_system_notifier_factory);
-    ADD_TEST(unit_test, test_actor_context_notifier_factory);
+    ADD_TEST(engine_test, test_actor_context_notifier_factory);
 #endif
-    ADD_TEST(unit_test, test_ping_pong);
-    ADD_TEST(unit_test, test_ask_respond);
-    ADD_TEST(unit_test, test_async_handler_scatter_gather);
-    ADD_TEST(unit_test, test_schedule);
-    ADD_TEST(unit_test, test_schedule_cancel);
-    ADD_TEST(unit_test, test_system_destroyed_while_handler_sleeps);
-    ADD_TEST(unit_test, test_actor_context_register_schedule_cancel);
+    ADD_TEST(engine_test, test_ping_pong);
+    ADD_TEST(engine_test, test_ask_respond);
+    ADD_TEST(engine_test, test_async_handler_scatter_gather);
+    ADD_TEST(engine_test, test_schedule);
+    ADD_TEST(engine_test, test_schedule_cancel);
+    ADD_TEST(engine_test, test_system_destroyed_while_handler_sleeps);
+    ADD_TEST(engine_test, test_actor_context_register_schedule_cancel);
     ADD_TEST(unit_test, test_actors_on_another_runtime);
     ADD_TEST(unit_test, test_serialize_zero_size);
     ADD_TEST(unit_test, test_serialize_pod);
