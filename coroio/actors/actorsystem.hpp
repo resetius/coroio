@@ -6,7 +6,6 @@
 #include "queue.hpp"
 
 #include <coroio/accept_errors.hpp>
-#include <coroio/arena.hpp>
 #include <coroio/sockutils.hpp>
 
 #include <functional>
@@ -56,7 +55,9 @@ struct TActorInternalState
  * loop.Loop();
  * @endcode
  */
-class TActorSystem
+// final: the engine's own calls of Send (one per inbound envelope, one per delayed message)
+// stay direct; without it they become virtual calls.
+class TActorSystem final : public IActorRuntime
 {
 public:
     /**
@@ -67,29 +68,13 @@ public:
      *                all processes in a distributed cluster.
      */
     TActorSystem(TPollerBase* poller, TNodeId nodeId = 1, std::function<void(const std::string&)> logger = {})
-        : Poller(poller)
-        , NodeId_(nodeId)
+        : IActorRuntime(poller, nodeId)
         , Logger_(std::move(logger))
     { }
 
     ~TActorSystem();
 
-#ifndef _WIN32
-    /// Creates a notifier on the poller thread. The poller must outlive it.
-    std::unique_ptr<INotifier> CreateNotifier();
-#endif
-
-    /**
-     * @brief Registers an actor and returns its system-wide ID.
-     *
-     * Takes ownership of the actor. The returned `TActorId` is valid until
-     * `TPoison` is delivered or the system is destroyed. Slots are reused
-     * with a bumped cookie to prevent stale delivery.
-     *
-     * @param actor Unique pointer to the actor (ownership transferred).
-     * @return Globally unique ID for this actor.
-     */
-    TActorId Register(IActor::TPtr actor);
+    TActorId Register(IActor::TPtr actor) override;
 
     /// Local ids in [1, FirstDynamicActorId) are reserved for well-known actors.
     static constexpr TLocalActorId FirstDynamicActorId = 128;
@@ -104,135 +89,14 @@ public:
      */
     TActorId RegisterWellKnown(TLocalActorId id, IActor::TPtr actor);
 
-    /// Suspends the current coroutine until `until`. Delegates to the poller.
-    auto Sleep(TTime until) {
-        return Poller->Sleep(until);
-    }
+    // The typed Send<T>, Schedule<T>, Ask<T>, and Sleep, CreateNotifier: see IActorRuntime.
+    using IActorRuntime::Send;
+    void Send(TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob) override;
 
-    /// Suspends the current coroutine for `duration`. Delegates to the poller.
-    template<typename Rep, typename Period>
-    auto Sleep(std::chrono::duration<Rep,Period> duration) {
-        return Poller->Sleep(duration);
-    }
+    using IActorRuntime::Schedule;
+    TEvent Schedule(TTime when, TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob) override;
 
-    /// Low-level send with a pre-serialized blob. Prefer the typed `Send<T>` overload.
-    void Send(TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob);
-
-    /**
-     * @brief Sends a typed message from `sender` to `recipient` (non-blocking).
-     *
-     * Routes automatically: local actors receive via their mailbox; remote
-     * actors (different `NodeId`) are serialized and queued to the outbound
-     * node buffer. Delivery happens on the next event-loop iteration.
-     *
-     * @tparam T Message type; must have `static TMessageId MessageId`. If it declares
-     *           `using LocalMessage = ...;` it is never serialized for the wire and
-     *           sending it to another node is dropped (logged).
-     * @param sender    Actor ID that appears as `ctx->Sender()` in the handler.
-     * @param recipient Destination actor ID.
-     * @param args      Constructor arguments forwarded to `T`.
-     */
-    template<typename T, typename... Args>
-    void Send(TActorId sender, TActorId recipient, Args&&... args) {
-        if (recipient.NodeId() == NodeId_) {
-            auto blob = SerializeNear<T>(GetPodAllocator(), std::forward<Args>(args)...);
-            Send(sender, recipient, T::MessageId, std::move(blob));
-        } else if constexpr (is_local_message_v<T>) {
-            if (Logger_) Logger_("Local message cannot be sent to a remote actor: " + recipient.ToString());
-        } else {
-            auto& maybeRemote = Nodes[recipient.NodeId()];
-            if (!maybeRemote.Node) {
-                if (Logger_) Logger_("Cannot send message to actor on different node: " + recipient.ToString());
-                return;
-            }
-            SerializeFarInplace<T>(*maybeRemote.Node, sender, recipient, std::forward<Args>(args)...);
-            if (maybeRemote.Flags.IsReady == 0) {
-                maybeRemote.Flags.IsReady = 1;
-                ReadyNodes.Push(recipient.NodeId());
-            }
-
-            YieldNotify();
-        }
-    }
-
-    /// Low-level schedule with a pre-serialized blob. Prefer the typed `Schedule<T>` overload.
-    TEvent Schedule(TTime when, TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob);
-
-    /**
-     * @brief Schedules a typed message to be delivered at `when`.
-     *
-     * @param when      Absolute time point for delivery.
-     * @param sender    Actor ID for the scheduled message.
-     * @param recipient Destination actor ID.
-     * @param args      Constructor arguments forwarded to `T`.
-     * @return Event handle — pass to `Cancel()` to abort before delivery.
-     */
-    template<typename T, typename... Args>
-    TEvent Schedule(TTime when, TActorId sender, TActorId recipient, Args&&... args) {
-        auto blob = SerializeNear<T>(GetPodAllocator(), std::forward<Args>(args)...);
-        return Schedule(when, sender, recipient, T::MessageId, std::move(blob));
-    }
-
-    /**
-     * @brief Cancels a previously scheduled message.
-     *
-     * Safe to call even if the message has already been delivered.
-     * @param event Handle returned by `Schedule()`.
-     */
-    void Cancel(TEvent event);
-
-    /**
-     * @brief Sends a request and returns an awaitable for the reply of type `T`.
-     *
-     * Registers a temporary one-shot actor that captures the reply and
-     * self-destructs via `TPoison`. Must be `co_await`-ed inside
-     * `ICoroActor::CoReceive` or an async `TBehavior::Receive`.
-     *
-     * @tparam T         Expected reply message type.
-     * @tparam TQuestion Request message type.
-     * @param recepient  Actor to send the question to.
-     * @param message    Request message forwarded to `Send`.
-     * @return Awaitable that resolves to `T` when the reply arrives.
-     *
-     * @code
-     * auto reply = co_await sys.Ask<Pong>(pingActor, Ping{});
-     * @endcode
-     */
-    template<typename T, typename TQuestion>
-    auto Ask(TActorId recepient, TQuestion&& message) {
-        class TAskAwaiter
-        {
-        public:
-            TAskAwaiter(const std::shared_ptr<TAskState<T>>& state)
-                : State(state)
-            { }
-
-            bool await_ready() const noexcept {
-                return false;
-            }
-
-            void await_suspend(THandle h) {
-                State->Handle = h;
-            }
-
-            T await_resume() {
-                if (T::MessageId != State->MessageId) {
-                    throw std::runtime_error("MessageId mismatch in Ask awaiter");
-                }
-
-                return DeserializeNear<T>(State->Blob);
-            }
-
-        private:
-            std::shared_ptr<TAskState<T>> State;
-        };
-
-        auto state = std::make_shared<TAskState<T>>();
-        auto askActor = std::make_unique<TAsk<T>>(state);
-        auto actorId = Register(std::move(askActor));
-        Send(actorId, recepient, TQuestion::MessageId, SerializeNear<TQuestion>(GetPodAllocator(), std::forward<TQuestion>(message)));
-        return TAskAwaiter{state};
-    }
+    void Cancel(TEvent event) override;
 
     /**
      * @brief Wakes up the internal scheduler to process newly ready nodes.
@@ -307,7 +171,9 @@ private:
     void GcIterationSync();
     void ExecuteSync();
     void DrainReadyNodes();
-    void AddPendingFuture(TLocalActorId id, TFuture<void>&& future);
+    void AddPendingFuture(TLocalActorId id, TFuture<void>&& future) override;
+    IOutputStream* RemoteStream(TActorId recipient) override;
+    void DropLocalMessage(TActorId recipient) override;
 
     TVoidTask OutboundServe(int id) {
         Nodes[id].Node->StartConnect();
@@ -392,9 +258,7 @@ private:
         if (actorId < Actors.size()) {
             if (auto* actor = Actors[actorId].Actor.get()) {
                 TActorId self{NodeId_, actorId, Actors[actorId].Cookie};
-                actor->BeforeUnregister(std::unique_ptr<TActorContext>(
-                    new (this) TActorContext(self, self, this)
-                ));
+                actor->BeforeUnregister(MakeContext(self, self));
             }
             AliveActors--;
             Actors[actorId] = {};
@@ -404,37 +268,12 @@ private:
         }
     }
 
-    void* AllocateActorContext() {
-        return ContextAllocator.Allocate();
-    }
-
-    void DeallocateActorContext(TActorContext* ptr) {
-        ContextAllocator.Deallocate(ptr);
-    }
-
     TFuture<void> SuspendExecution(int nodeId) {
         Nodes[nodeId].Pending = co_await Self();
         co_await std::suspend_always();
         Nodes[nodeId].Pending = {};
         co_return;
     }
-
-    // TODO: rewrite
-    struct TPodAllocator {
-        void* Acquire(size_t size) {
-            return ::operator new(size);
-        }
-
-        void Release(void* ptr) {
-            ::operator delete(ptr);
-        }
-    };
-
-    TPodAllocator& GetPodAllocator() {
-        return PodAllocator;
-    }
-
-    TPollerBase* Poller;
 
     TUnboundedVectorQueue<TLocalActorId> ReadyActors;
     std::vector<TActorInternalState> Actors;
@@ -445,13 +284,8 @@ private:
 
     TActorId Emplace(TLocalActorId id, TCookie cookie, IActor::TPtr actor);
 
-    TArenaAllocator<TActorContext> ContextAllocator;
-
-    TPodAllocator PodAllocator;
-
     TLocalActorId NextActorId_ = FirstDynamicActorId;
     TCookie NextCookie_ = 1;
-    TNodeId NodeId_ = 1;
     THandle YieldCoroutine_{};
     THandle ScheduleCoroutine_{};
     bool IsYielding_ = true;
@@ -484,53 +318,7 @@ private:
     std::priority_queue<TDelayed> DelayedMessages;
 
     std::vector<THandle> Handles;
-
-    friend class TActorContext;
 };
-
-inline TFuture<void> TActorContext::Sleep(TTime until) {
-    co_return co_await ActorSystem->Sleep(until);
-}
-
-template<typename Rep, typename Period>
-inline TFuture<void> TActorContext::Sleep(std::chrono::duration<Rep,Period> duration) {
-    co_return co_await ActorSystem->Sleep(duration);
-}
-
-template<typename T, typename TQuestion>
-inline TFuture<T> TActorContext::Ask(TActorId recipient, TQuestion&& question) {
-    co_return co_await ActorSystem->Ask<T>(recipient, std::forward<TQuestion>(question));
-}
-
-template<typename T, typename... Args>
-inline void TActorContext::Send(TActorId to, Args&&... args) {
-    ActorSystem->Send<T>(Self(), to, std::forward<Args>(args)...);
-}
-template<typename T, typename... Args>
-inline void TActorContext::Forward(TActorId to, Args&&... args) {
-    ActorSystem->Send<T>(Sender(), to, std::forward<Args>(args)...);
-}
-
-template<typename T, typename... Args>
-inline void TActorContext::SendAs(TActorId from, TActorId to, Args&&... args) {
-    ActorSystem->Send<T>(from, to, std::forward<Args>(args)...);
-}
-
-template<typename T, typename... Args>
-inline TEvent TActorContext::Schedule(TTime when, TActorId sender, TActorId recipient, Args&&... args) {
-    auto blob = SerializeNear<T>(ActorSystem->GetPodAllocator(), std::forward<Args>(args)...);
-    return Schedule(when, sender, recipient, T::MessageId, std::move(blob));
-}
-
-inline void* TActorContext::operator new(size_t size, TActorSystem* actorSystem) {
-    return actorSystem->AllocateActorContext();
-}
-
-inline void TActorContext::operator delete(TActorContext* self, std::destroying_delete_t) {
-    auto* actorSystem = self->ActorSystem;
-    self->~TActorContext();
-    actorSystem->DeallocateActorContext(self);
-}
 
 } // namespace NActors
 } // namespace NNet

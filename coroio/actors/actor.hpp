@@ -3,8 +3,10 @@
 #include <assert.h>
 #include <memory>
 #include <new>
+#include <coroio/arena.hpp>
 #include <coroio/corochain.hpp>
 #include <coroio/notifier.hpp>
+#include <coroio/poller.hpp>
 #include "messages.hpp"
 #include "actorid.hpp"
 
@@ -110,7 +112,7 @@
 namespace NNet {
 namespace NActors {
 
-class TActorSystem;
+class IActorRuntime;
 class IActor;
 
 /**
@@ -161,7 +163,7 @@ public:
     }
 
 #ifndef _WIN32
-    /// Creates a notifier bound to the actor system's poller, on the poller thread.
+    /// Creates a notifier bound to the poller of the loop the handler runs on, on its thread.
     std::unique_ptr<INotifier> CreateNotifier();
 #endif
 
@@ -327,8 +329,8 @@ public:
      * This is essential for non-blocking actor implementations.
      */
     struct TAsync {
-        TAsync(TActorSystem* actorSystem, TLocalActorId actorId)
-            : ActorSystem_(actorSystem)
+        TAsync(IActorRuntime* runtime, TLocalActorId actorId)
+            : Runtime_(runtime)
             , ActorId_(actorId)
         { }
 
@@ -336,7 +338,7 @@ public:
 
     private:
         TLocalActorId ActorId_;
-        TActorSystem* ActorSystem_;
+        IActorRuntime* Runtime_;
     };
 
     /**
@@ -346,25 +348,30 @@ public:
     TAsync StartAsync();
 
     static void* operator new(size_t) = delete;
-    static void* operator new(size_t size, TActorSystem* actorSystem);
-    // Destroying: it reads ActorSystem, and a plain operator delete runs after the object's lifetime,
-    // when g++ may have dropped the store of ActorSystem (-flifetime-dse): a crash under -O3.
+    static void* operator new(size_t size, IActorRuntime* runtime);
+    // Destroying: it reads Runtime, and a plain operator delete runs after the object's lifetime,
+    // when g++ may have dropped the store of Runtime (-flifetime-dse): a crash under -O3.
     static void operator delete(TActorContext* self, std::destroying_delete_t);
 
 private:
-    TActorContext(TActorId sender, TActorId self, TActorSystem* actorSystem)
+    TActorContext(TActorId sender, TActorId self, IActorRuntime* runtime)
         : Sender_(sender)
         , Self_(self)
-        , ActorSystem(actorSystem)
+        , Runtime(runtime)
     { }
 
     TActorId Sender_;              ///< Sender of the current message
     TActorId Self_;                ///< This actor's ID
-    TActorSystem* ActorSystem = nullptr;  ///< Pointer to the actor system
+    IActorRuntime* Runtime = nullptr;  ///< What the handler runs on
 
-    friend class TActorSystem;
+    friend class IActorRuntime;
     friend class TMockActorContext;
 };
+
+// A context is built and freed for every message: each field is a store per receive,
+// and a destructor would run per receive too.
+static_assert(sizeof(TActorContext) == 2 * sizeof(TActorId) + sizeof(void*));
+static_assert(std::is_trivially_destructible_v<TActorContext>);
 
 /**
  * @brief Mock actor context for testing purposes
@@ -374,8 +381,8 @@ private:
  */
 class TMockActorContext : public TActorContext {
 public:
-    TMockActorContext(TActorId sender, TActorId self, TActorSystem* actorSystem)
-        : TActorContext(sender, self, actorSystem)
+    TMockActorContext(TActorId sender, TActorId self, IActorRuntime* runtime)
+        : TActorContext(sender, self, runtime)
     { }
 };
 
@@ -715,12 +722,266 @@ private:
     std::shared_ptr<TAskState<T>> State;
 };
 
+/**
+ * @brief What a handler runs on: `TActorSystem`, or one loop of an engine that has several.
+ *
+ * `TActorContext` reaches its engine only through this class. An engine implements the
+ * blob-level virtual methods; the typed `Send<T>`, `Schedule<T>` and `Ask<T>` are written
+ * here once on top of them. The poller and the arena of the contexts belong to the loop,
+ * so `Sleep`, `CreateNotifier` and freeing a context need no virtual call.
+ */
+class IActorRuntime {
+public:
+    /// Low-level send with a pre-serialized blob. Prefer the typed `Send<T>` overload.
+    virtual void Send(TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob) = 0;
+
+    /**
+     * @brief Sends a typed message from `sender` to `recipient` (non-blocking).
+     *
+     * Routes automatically: local actors receive via their mailbox; remote
+     * actors (different `NodeId`) are serialized and queued to the outbound
+     * node buffer. Delivery happens on the next event-loop iteration.
+     *
+     * @tparam T Message type; must have `static TMessageId MessageId`. If it declares
+     *           `using LocalMessage = ...;` it is never serialized for the wire and
+     *           sending it to another node is dropped (logged).
+     * @param sender    Actor ID that appears as `ctx->Sender()` in the handler.
+     * @param recipient Destination actor ID.
+     * @param args      Constructor arguments forwarded to `T`.
+     */
+    template<typename T, typename... Args>
+    void Send(TActorId sender, TActorId recipient, Args&&... args) {
+        if (recipient.NodeId() == NodeId_) {
+            // One call into the engine, the virtual Send below: 2-3 instructions per message more than a
+            // direct call with g++ 15; a second one (a virtual NodeId(), say) adds another indirect call.
+            // g++ 15 inlines Send<T> into handlers; Apple clang 21 keeps it out of line, one copy per T.
+            auto blob = SerializeNear<T>(PodAllocator, std::forward<Args>(args)...);
+            Send(sender, recipient, T::MessageId, std::move(blob));
+        } else {
+            SendFar<T>(sender, recipient, std::forward<Args>(args)...);
+        }
+    }
+
+    /// Low-level schedule with a pre-serialized blob. Prefer the typed `Schedule<T>` overload.
+    virtual TEvent Schedule(TTime when, TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob) = 0;
+
+    /**
+     * @brief Schedules a typed message to be delivered at `when`.
+     *
+     * @param when      Absolute time point for delivery.
+     * @param sender    Actor ID for the scheduled message.
+     * @param recipient Destination actor ID.
+     * @param args      Constructor arguments forwarded to `T`.
+     * @return Event handle — pass to `Cancel()` to abort before delivery.
+     */
+    template<typename T, typename... Args>
+    TEvent Schedule(TTime when, TActorId sender, TActorId recipient, Args&&... args) {
+        auto blob = SerializeNear<T>(PodAllocator, std::forward<Args>(args)...);
+        return Schedule(when, sender, recipient, T::MessageId, std::move(blob));
+    }
+
+    /**
+     * @brief Cancels a previously scheduled message.
+     *
+     * Safe to call even if the message has already been delivered.
+     * @param event Handle returned by `Schedule()`.
+     */
+    virtual void Cancel(TEvent event) = 0;
+
+    /**
+     * @brief Registers an actor and returns its system-wide ID.
+     *
+     * Takes ownership of the actor. The returned `TActorId` is valid until
+     * `TPoison` is delivered or the system is destroyed. Slots are reused
+     * with a bumped cookie to prevent stale delivery.
+     *
+     * @param actor Unique pointer to the actor (ownership transferred).
+     * @return Globally unique ID for this actor.
+     */
+    virtual TActorId Register(IActor::TPtr actor) = 0;
+
+    /**
+     * @brief Sends a request and returns an awaitable for the reply of type `T`.
+     *
+     * Registers a temporary one-shot actor that captures the reply and
+     * self-destructs via `TPoison`. Must be `co_await`-ed inside
+     * `ICoroActor::CoReceive` or an async `TBehavior::Receive`.
+     *
+     * @tparam T         Expected reply message type.
+     * @tparam TQuestion Request message type.
+     * @param recepient  Actor to send the question to.
+     * @param message    Request message forwarded to `Send`.
+     * @return Awaitable that resolves to `T` when the reply arrives.
+     *
+     * @code
+     * auto reply = co_await sys.Ask<Pong>(pingActor, Ping{});
+     * @endcode
+     */
+    template<typename T, typename TQuestion>
+    auto Ask(TActorId recepient, TQuestion&& message) {
+        class TAskAwaiter
+        {
+        public:
+            TAskAwaiter(const std::shared_ptr<TAskState<T>>& state)
+                : State(state)
+            { }
+
+            bool await_ready() const noexcept {
+                return false;
+            }
+
+            void await_suspend(THandle h) {
+                State->Handle = h;
+            }
+
+            T await_resume() {
+                if (T::MessageId != State->MessageId) {
+                    throw std::runtime_error("MessageId mismatch in Ask awaiter");
+                }
+
+                return DeserializeNear<T>(State->Blob);
+            }
+
+        private:
+            std::shared_ptr<TAskState<T>> State;
+        };
+
+        auto state = std::make_shared<TAskState<T>>();
+        auto askActor = std::make_unique<TAsk<T>>(state);
+        auto actorId = Register(std::move(askActor));
+        Send(actorId, recepient, TQuestion::MessageId, SerializeNear<TQuestion>(PodAllocator, std::forward<TQuestion>(message)));
+        return TAskAwaiter{state};
+    }
+
+    /// Suspends the current coroutine until `until`. Delegates to the poller.
+    auto Sleep(TTime until) {
+        return Poller->Sleep(until);
+    }
+
+    /// Suspends the current coroutine for `duration`. Delegates to the poller.
+    template<typename Rep, typename Period>
+    auto Sleep(std::chrono::duration<Rep,Period> duration) {
+        return Poller->Sleep(duration);
+    }
+
+#ifndef _WIN32
+    /// Creates a notifier on the poller thread. The poller must outlive it.
+    std::unique_ptr<INotifier> CreateNotifier();
+#endif
+
+protected:
+    IActorRuntime(TPollerBase* poller, TNodeId nodeId)
+        : Poller(poller)
+        , NodeId_(nodeId)
+    { }
+
+    ~IActorRuntime() = default;
+
+    /// The context of a handler that runs here. Inline: called for every message, so out of
+    /// line it would add a function call to every receive.
+    TActorContext::TPtr MakeContext(TActorId sender, TActorId self) {
+        return TActorContext::TPtr(new (this) TActorContext(sender, self, this));
+    }
+
+    // Fields, not virtual getters: every typed send compares NodeId_, and a virtual NodeId() would add
+    // an indirect call to it (one costs 2-3 instructions per message with g++ 15, see Send<T>);
+    // Sleep and CreateNotifier reach the poller of the loop without a call into the engine.
+    TPollerBase* Poller;
+    TNodeId NodeId_;
+
+private:
+    // Out of line on purpose: inlined into handlers, the remote branch costs every local send
+    // 11-18 instructions with g++ 15 and up to 9 with clang 22 (more callee-saved registers).
+    template<typename T, typename... Args>
+    [[gnu::noinline]] void SendFar(TActorId sender, TActorId recipient, Args&&... args) {
+        if constexpr (is_local_message_v<T>) {
+            DropLocalMessage(recipient);
+        } else if (auto* stream = RemoteStream(recipient)) {
+            SerializeFarInplace<T>(*stream, sender, recipient, std::forward<Args>(args)...);
+        }
+    }
+
+    /// Pauses the mailbox of `actorId` until `future` completes.
+    virtual void AddPendingFuture(TLocalActorId actorId, TFuture<void>&& future) = 0;
+    /// The outbound stream of the node of a remote `recipient`, for one frame, with the flush
+    /// of the node scheduled; nullptr (logged) if there is no such node. The flush runs on a later
+    /// pass of the loop, so after the caller has written its frame: never inline or from another thread.
+    // One hook per remote send on purpose: a second one after the write costs 8-18 instructions
+    // per send, a callback that writes the frame 18-23 (about 3% of an empty ping on the rpi5).
+    virtual IOutputStream* RemoteStream(TActorId recipient) = 0;
+    /// A `LocalMessage` type was sent to a remote `recipient`.
+    virtual void DropLocalMessage(TActorId recipient) = 0;
+
+    // TODO: rewrite
+    struct TPodAllocator {
+        void* Acquire(size_t size) {
+            return ::operator new(size);
+        }
+
+        void Release(void* ptr) {
+            ::operator delete(ptr);
+        }
+    };
+
+    // A field, so that a context is allocated and freed inline, once per message each:
+    // freeing it through a virtual call costs 5 instructions per message with g++ 15. In the base
+    // class it outlives the engine's members, whose suspended handlers free their contexts into it.
+    TArenaAllocator<TActorContext> ContextAllocator;
+    TPodAllocator PodAllocator;
+
+    friend class TActorContext;
+};
+
 template<typename T>
 void TAsk<T>::Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx) {
     State->MessageId = messageId;
     State->Blob = std::move(blob);
     State->Handle.resume();
     ctx->Send<TPoison>(ctx->Self());
+}
+
+inline TFuture<void> TActorContext::Sleep(TTime until) {
+    co_return co_await Runtime->Sleep(until);
+}
+
+template<typename Rep, typename Period>
+inline TFuture<void> TActorContext::Sleep(std::chrono::duration<Rep,Period> duration) {
+    co_return co_await Runtime->Sleep(duration);
+}
+
+template<typename T, typename TQuestion>
+inline TFuture<T> TActorContext::Ask(TActorId recipient, TQuestion&& question) {
+    co_return co_await Runtime->Ask<T>(recipient, std::forward<TQuestion>(question));
+}
+
+template<typename T, typename... Args>
+inline void TActorContext::Send(TActorId to, Args&&... args) {
+    Runtime->Send<T>(Self(), to, std::forward<Args>(args)...);
+}
+template<typename T, typename... Args>
+inline void TActorContext::Forward(TActorId to, Args&&... args) {
+    Runtime->Send<T>(Sender(), to, std::forward<Args>(args)...);
+}
+
+template<typename T, typename... Args>
+inline void TActorContext::SendAs(TActorId from, TActorId to, Args&&... args) {
+    Runtime->Send<T>(from, to, std::forward<Args>(args)...);
+}
+
+template<typename T, typename... Args>
+inline TEvent TActorContext::Schedule(TTime when, TActorId sender, TActorId recipient, Args&&... args) {
+    return Runtime->Schedule<T>(when, sender, recipient, std::forward<Args>(args)...);
+}
+
+// Inline and not virtual, both of them: see IActorRuntime::ContextAllocator.
+inline void* TActorContext::operator new(size_t size, IActorRuntime* runtime) {
+    return runtime->ContextAllocator.Allocate();
+}
+
+inline void TActorContext::operator delete(TActorContext* self, std::destroying_delete_t) {
+    auto* runtime = self->Runtime;
+    self->~TActorContext();
+    runtime->ContextAllocator.Deallocate(self);
 }
 
 } // namespace NActors

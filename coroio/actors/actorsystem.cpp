@@ -15,49 +15,6 @@ TActorSystem::~TActorSystem() {
     }
 }
 
-#ifndef _WIN32
-std::unique_ptr<INotifier> TActorSystem::CreateNotifier() {
-    if (!Poller) {
-        throw std::logic_error("creating a notifier requires a poller");
-    }
-    return Poller->CreateNotifier();
-}
-
-std::unique_ptr<INotifier> TActorContext::CreateNotifier() {
-    return ActorSystem->CreateNotifier();
-}
-#endif
-
-void TActorContext::Send(TActorId to, TMessageId messageId, TBlob blob)
-{
-    ActorSystem->Send(Self(), to, messageId, std::move(blob));
-}
-
-void TActorContext::Forward(TActorId to, TMessageId messageId, TBlob blob)
-{
-    ActorSystem->Send(Sender(), to, messageId, std::move(blob));
-}
-
-void TActorContext::SendAs(TActorId from, TActorId to, TMessageId messageId, TBlob blob)
-{
-    ActorSystem->Send(from, to, messageId, std::move(blob));
-}
-
-TEvent TActorContext::Schedule(TTime when, TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob)
-{
-    return ActorSystem->Schedule(when, sender, recipient, messageId, std::move(blob));
-}
-
-void TActorContext::Cancel(TEvent event)
-{
-    ActorSystem->Cancel(event);
-}
-
-TActorId TActorContext::Register(std::unique_ptr<IActor> actor)
-{
-    return ActorSystem->Register(std::move(actor));
-}
-
 TActorId TActorSystem::Register(IActor::TPtr actor) {
     TLocalActorId id = 0;
     if (!FreeActorIds.empty()) {
@@ -90,9 +47,7 @@ TActorId TActorSystem::Emplace(TLocalActorId id, TCookie cookie, IActor::TPtr ac
     }
     Actors[id] = std::move(state);
 
-    Actors[id].Actor->AfterRegister(std::unique_ptr<TActorContext>(
-        new (this) TActorContext(actorId, actorId, this)
-    ));
+    Actors[id].Actor->AfterRegister(MakeContext(actorId, actorId));
 
     return actorId;
 }
@@ -147,6 +102,30 @@ void TActorSystem::Send(TActorId sender, TActorId recipient, TMessageId messageI
     YieldNotify();
 }
 
+IOutputStream* TActorSystem::RemoteStream(TActorId recipient) {
+    auto& maybeRemote = Nodes[recipient.NodeId()];
+    if (!maybeRemote.Node) {
+        if (Logger_) {
+            Logger_("Cannot send message to actor on different node: " + recipient.ToString());
+        }
+        return nullptr;
+    }
+    // The flush runs from the loop, after the caller has written its frame.
+    if (maybeRemote.Flags.IsReady == 0) {
+        maybeRemote.Flags.IsReady = 1;
+        ReadyNodes.Push(recipient.NodeId());
+    }
+
+    YieldNotify();
+    return maybeRemote.Node.get();
+}
+
+void TActorSystem::DropLocalMessage(TActorId recipient) {
+    if (Logger_) {
+        Logger_("Local message cannot be sent to a remote actor: " + recipient.ToString());
+    }
+}
+
 void TActorSystem::ExecuteSync() {
     while (!ReadyActors.Empty()) {
         auto actorId = ReadyActors.Front();
@@ -177,9 +156,7 @@ void TActorSystem::ExecuteSync() {
                 ShutdownActor(actorId);
                 break;
             }
-            auto ctx = std::unique_ptr<TActorContext>(
-                new (this) TActorContext(envelope.Sender, envelope.Recipient, this)
-            );
+            auto ctx = MakeContext(envelope.Sender, envelope.Recipient);
             actor->Receive(envelope.MessageId, std::move(envelope.Blob), std::move(ctx));
             if (Actors[actorId].Pending.raw()) [[unlikely]] {
                 break;

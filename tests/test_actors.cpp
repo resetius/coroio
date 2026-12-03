@@ -410,6 +410,262 @@ void test_schedule_cancel() {
     ASSERT_TRUE(elapsed >= std::chrono::milliseconds(10) && elapsed < std::chrono::milliseconds(1000));
 }
 
+class TSleeper : public ICoroActor {
+public:
+    explicit TSleeper(bool& asleep)
+        : Asleep(asleep)
+    { }
+
+    TFuture<void> CoReceive(TMessageId, TBlob, TActorContext::TPtr ctx) override {
+        Asleep = true;
+        co_await ctx->Sleep(std::chrono::hours(1));
+    }
+
+    bool& Asleep;
+};
+
+// The frame of a suspended handler frees its context when the system is destroyed:
+// the context arena must still be alive then (a use-after-free under ASan otherwise).
+void test_system_destroyed_while_handler_sleeps() {
+    TLoop<TDefaultPoller> loop;
+    bool asleep = false;
+    {
+        TActorSystem actorSystem(&loop.Poller());
+        auto sleeper = actorSystem.Register(std::make_unique<TSleeper>(asleep));
+        actorSystem.Send<TPingMessage>(sleeper, sleeper);
+        actorSystem.Serve();
+        while (!asleep) {
+            loop.Step();
+        }
+    }
+}
+
+struct TValueMessage {
+    static constexpr TMessageId MessageId = 410;
+    int Value = 0;
+};
+
+class TValueRecorder : public IActor {
+public:
+    explicit TValueRecorder(std::vector<int>& values)
+        : Values(values)
+    { }
+
+    void Receive(TMessageId, TBlob blob, TActorContext::TPtr ctx) override {
+        Values.push_back(DeserializeNear<TValueMessage>(blob).Value);
+        if (Values.back() == 3) {
+            ctx->Send<TPoison>(ctx->Self());
+        }
+    }
+
+    std::vector<int>& Values;
+};
+
+// The context reaches TActorSystem's Register, Schedule and Cancel through IActorRuntime.
+class TRuntimeUser : public IActor {
+public:
+    explicit TRuntimeUser(std::vector<int>& values)
+        : Values(values)
+    { }
+
+    void Receive(TMessageId, TBlob, TActorContext::TPtr ctx) override {
+        auto child = ctx->Register(std::make_unique<TValueRecorder>(Values));
+        ctx->Send<TValueMessage>(child, 1);
+        auto now = TClock::now();
+        ctx->Cancel(ctx->Schedule<TValueMessage>(now + std::chrono::milliseconds(5), ctx->Self(), child, 2));
+        ctx->Schedule<TValueMessage>(now + std::chrono::milliseconds(10), ctx->Self(), child, 3);
+        ctx->Send<TPoison>(ctx->Self());
+    }
+
+    std::vector<int>& Values;
+};
+
+void test_actor_context_register_schedule_cancel() {
+    TLoop<TDefaultPoller> loop;
+    TActorSystem actorSystem(&loop.Poller());
+    std::vector<int> values;
+    auto user = actorSystem.Register(std::make_unique<TRuntimeUser>(values));
+    actorSystem.Send<TValueMessage>(user, user);
+    actorSystem.Serve();
+    while (actorSystem.ActorsSize() > 0) {
+        loop.Step();
+    }
+    ASSERT_EQ(values, (std::vector<int>{1, 3}));
+}
+
+struct TFrameStream : IOutputStream {
+    std::span<char> Acquire(size_t size) override {
+        Data.resize(Committed + size);
+        return {Data.data() + Committed, size};
+    }
+
+    void Commit(size_t size) override {
+        Committed += size;
+    }
+
+    std::vector<char> Data;
+    size_t Committed = 0;
+};
+
+// An engine other than TActorSystem, with actors and a queue of its own, stepped by hand:
+// handlers reach it only through IActorRuntime.
+class TQueueRuntime final : public IActorRuntime {
+public:
+    static constexpr TLocalActorId FirstId = 200;
+
+    explicit TQueueRuntime(TPollerBase* poller)
+        : IActorRuntime(poller, 1)
+    { }
+
+    using IActorRuntime::Send;
+    void Send(TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob) override {
+        Queue.push_back({sender, recipient, messageId, std::move(blob)});
+    }
+
+    NActors::TEvent Schedule(TTime when, TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob) override {
+        Scheduled.push_back({sender, recipient, messageId, std::move(blob)});
+        return {static_cast<unsigned>(Scheduled.size()), when};
+    }
+
+    void Cancel(NActors::TEvent event) override {
+        Cancelled.push_back(event.first);
+    }
+
+    TActorId Register(IActor::TPtr actor) override {
+        TActorId id{1, static_cast<TLocalActorId>(FirstId + Actors.size()), 1};
+        Actors.push_back(std::move(actor));
+        Actors.back()->AfterRegister(MakeContext(id, id));
+        return id;
+    }
+
+    // Delivers one queued message; false if there is none.
+    bool Step() {
+        if (Queue.empty()) {
+            return false;
+        }
+        auto envelope = std::move(Queue.front());
+        Queue.pop_front();
+        auto& actor = Actors.at(envelope.Recipient.ActorId() - FirstId);
+        if (envelope.MessageId == TPoison::MessageId) {
+            actor.reset();
+        } else if (actor) {
+            actor->Receive(envelope.MessageId, std::move(envelope.Blob), MakeContext(envelope.Sender, envelope.Recipient));
+        }
+        return true;
+    }
+
+    std::deque<TEnvelope> Queue;
+    std::vector<TEnvelope> Scheduled;
+    std::vector<unsigned> Cancelled;
+    std::vector<IActor::TPtr> Actors;
+    std::vector<TFuture<void>> Parked;
+    TFrameStream Remote;
+    std::vector<TActorId> Flushed;
+    std::vector<TActorId> Dropped;
+
+private:
+    void AddPendingFuture(TLocalActorId, TFuture<void>&& future) override {
+        Parked.emplace_back(std::move(future));
+    }
+
+    IOutputStream* RemoteStream(TActorId recipient) override {
+        Flushed.push_back(recipient);
+        return &Remote;
+    }
+
+    void DropLocalMessage(TActorId recipient) override {
+        Dropped.push_back(recipient);
+    }
+};
+
+struct TTextMessage {
+    static constexpr TMessageId MessageId = 411;
+    using LocalMessage = void;
+    std::string Text;
+};
+
+class TEchoActor : public IActor {
+public:
+    void Receive(TMessageId, TBlob, TActorContext::TPtr ctx) override {
+        ctx->Send<TPongMessage>(ctx->Sender());
+    }
+};
+
+// Uses every part of the context: typed and blob sends, a remote recipient, a local-only
+// message to it, Sleep, Ask, Schedule, Cancel and Register.
+class TTraveller : public ICoroActor {
+public:
+    TTraveller(TActorId echo, std::vector<int>& values, bool& done)
+        : Echo(echo)
+        , Values(values)
+        , Done(done)
+    { }
+
+    TFuture<void> CoReceive(TMessageId, TBlob, TActorContext::TPtr ctx) override {
+        const TActorId remote{2, 300, 9};
+        co_await ctx->Sleep(std::chrono::milliseconds(1));
+        // The awaiter of Ask throws unless the reply is a TPongMessage.
+        co_await ctx->Ask<TPongMessage>(Echo, TPingMessage{});
+        ctx->Send<TValueMessage>(remote, 7);
+        ctx->Send<TTextMessage>(remote, "stays here");
+        auto child = ctx->Register(std::make_unique<TValueRecorder>(Values));
+        TAllocator alloc;
+        ctx->Send(child, TValueMessage::MessageId, SerializeNear<TValueMessage>(alloc, 1));
+        ctx->Send<TValueMessage>(child, 2);
+        ctx->Forward<TValueMessage>(child, 4);
+        ctx->SendAs<TValueMessage>(Echo, child, 3);
+        ctx->Cancel(ctx->Schedule<TValueMessage>(TClock::now(), ctx->Self(), child, 5));
+        Done = true;
+    }
+
+    TActorId Echo;
+    std::vector<int>& Values;
+    bool& Done;
+};
+
+void test_actors_on_another_runtime() {
+    TLoop<TDefaultPoller> loop;
+    TQueueRuntime runtime(&loop.Poller());
+    std::vector<int> values;
+    bool done = false;
+    auto echo = runtime.Register(std::make_unique<TEchoActor>());
+    auto traveller = runtime.Register(std::make_unique<TTraveller>(echo, values, done));
+    const TActorId starter{1, 150, 3};
+    runtime.Send<TPingMessage>(starter, traveller);
+    while (!done) {
+        while (runtime.Step()) { }
+        if (!done) {
+            loop.Step();
+        }
+    }
+    while (runtime.Step()) { }
+
+    // The traveller, the echo, the one-shot actor of Ask (gone after its TPoison) and the recorder (gone after 3)
+    ASSERT_EQ(runtime.Actors.size(), 4);
+    ASSERT_TRUE(runtime.Actors[0] && runtime.Actors[1] && !runtime.Actors[2] && !runtime.Actors[3]);
+    ASSERT_EQ(runtime.Parked.size(), 1);
+    ASSERT_TRUE(runtime.Parked[0].done());
+    ASSERT_EQ(values, (std::vector<int>{1, 2, 4, 3}));
+
+    const TActorId remote{2, 300, 9};
+    ASSERT_EQ(runtime.Flushed, (std::vector<TActorId>{remote}));
+    ASSERT_EQ(runtime.Dropped, (std::vector<TActorId>{remote}));
+    ASSERT_EQ(runtime.Remote.Committed, sizeof(THeader) + sizeof(int));
+    THeader header;
+    std::memcpy(&header, runtime.Remote.Data.data(), sizeof(header));
+    ASSERT_EQ(header.Sender, traveller);
+    ASSERT_EQ(header.Recipient, remote);
+    ASSERT_EQ(header.MessageId, TValueMessage::MessageId);
+    int value = 0;
+    std::memcpy(&value, runtime.Remote.Data.data() + sizeof(header), sizeof(value));
+    ASSERT_EQ(value, 7);
+
+    ASSERT_EQ(runtime.Scheduled.size(), 1);
+    ASSERT_EQ(runtime.Scheduled[0].Sender, traveller);
+    ASSERT_EQ(DeserializeNear<TValueMessage>(runtime.Scheduled[0].Blob).Value, 5);
+    ASSERT_EQ(runtime.Cancelled, (std::vector<unsigned>{1}));
+}
+
 struct TEmptyMessage {
     bool operator==(const TEmptyMessage&) const = default;
 };
@@ -2661,6 +2917,9 @@ int main(int argc, char** argv) {
     ADD_TEST(unit_test, test_async_handler_scatter_gather);
     ADD_TEST(unit_test, test_schedule);
     ADD_TEST(unit_test, test_schedule_cancel);
+    ADD_TEST(unit_test, test_system_destroyed_while_handler_sleeps);
+    ADD_TEST(unit_test, test_actor_context_register_schedule_cancel);
+    ADD_TEST(unit_test, test_actors_on_another_runtime);
     ADD_TEST(unit_test, test_serialize_zero_size);
     ADD_TEST(unit_test, test_serialize_pod);
     ADD_TEST(unit_test, test_serialize_non_pod);

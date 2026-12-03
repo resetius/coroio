@@ -363,7 +363,7 @@ public:
 /**
  * @brief Serializes a message directly into a stream buffer with a `THeader` prefix.
  *
- * Used by `TActorSystem::Send` when routing to a remote node. Writes
+ * Used by `IActorRuntime::SendFar` when routing to a remote node. Writes
  * `THeader + payload` into the node's outbound buffer in one contiguous
  * region — no intermediate allocation.
  *
