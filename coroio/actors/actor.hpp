@@ -379,12 +379,17 @@ static_assert(std::is_trivially_destructible_v<TActorContext>);
  * TMockActorContext provides a testable version of TActorContext
  * that can be constructed directly for unit testing actors.
  */
-class TMockActorContext : public TActorContext {
+class TMockActorContext final : public TActorContext {
 public:
     TMockActorContext(TActorId sender, TActorId self, IActorRuntime* runtime)
         : TActorContext(sender, self, runtime)
     { }
 };
+
+// It takes an arena cell of a TActorContext, and the destroying delete runs only ~TActorContext:
+// no room for fields and no destructor of its own.
+static_assert(sizeof(TMockActorContext) == sizeof(TActorContext));
+static_assert(std::is_trivially_destructible_v<TMockActorContext>);
 
 /**
  * @brief Base interface for all actors in the system
@@ -975,6 +980,8 @@ inline TEvent TActorContext::Schedule(TTime when, TActorId sender, TActorId reci
 
 // Inline and not virtual, both of them: see IActorRuntime::ContextAllocator.
 inline void* TActorContext::operator new(size_t size, IActorRuntime* runtime) {
+    // The cell fits a TActorContext only: a derived class with fields would overflow it.
+    assert(size == sizeof(TActorContext));
     return runtime->ContextAllocator.Allocate();
 }
 
