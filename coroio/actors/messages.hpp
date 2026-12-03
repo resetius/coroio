@@ -338,6 +338,29 @@ inline size_t WriteFiller(char (&out)[MaxFillerSize], uint64_t offset) {
 }
 
 /**
+ * @brief Abstract write-buffer interface used by the actor transport layer.
+ *
+ * Follows an acquire/commit pattern: call `Acquire` to reserve contiguous
+ * space, write into it, then call `Commit` with the number of bytes actually
+ * written. This allows zero-copy serialization directly into network buffers.
+ */
+class IOutputStream {
+public:
+    virtual ~IOutputStream() = default;
+    /// Reserves `size` contiguous bytes after the committed ones and returns a span over them.
+    /// A reservation that is not committed (its writer threw) is reused by the next `Acquire`.
+    virtual std::span<char> Acquire(size_t size) = 0;
+    /// Marks `size` previously acquired bytes as ready to send.
+    virtual void Commit(size_t size) = 0;
+    /// Stream offset of the next `Acquire`, or a value congruent to it mod `MaxPayloadAlignment`:
+    /// payloads with `PayloadAlignment` are padded relative to it, and only their writers call it.
+    /// The default suits a stream that keeps each frame in its own buffer.
+    virtual uint64_t Offset() const {
+        return 0;
+    }
+};
+
+/**
  * @brief Serializes a message directly into a stream buffer with a `THeader` prefix.
  *
  * Used by `TActorSystem::Send` when routing to a remote node. Writes

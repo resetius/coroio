@@ -672,5 +672,56 @@ private:
     IBehavior* CurrentBehavior_ = nullptr;
 };
 
+enum class ESystemMessages : TMessageId {
+    PoisonPill = 1,
+    // The envelope readers drop a padded frame with this id, which is how TNode writes it
+    Filler = FillerMessageId
+};
+
+/**
+ * @brief System message that terminates the receiving actor.
+ *
+ * Sending `TPoison` to any actor removes it from the system. Its destructor
+ * is called on the next GC cycle. The actor slot is then recycled with a
+ * bumped cookie so stale messages cannot reach its successor.
+ *
+ * @code
+ * ctx->Send<TPoison>(actorToKill);
+ * @endcode
+ */
+struct TPoison {
+    static constexpr TMessageId MessageId = static_cast<TMessageId>(ESystemMessages::PoisonPill);
+};
+
+template<typename T>
+class TAskState
+{
+public:
+    THandle Handle = nullptr;
+    TMessageId MessageId = 0;
+    TBlob Blob;
+};
+
+template<typename T>
+class TAsk final : public IActor {
+public:
+    TAsk(const std::shared_ptr<TAskState<T>>& state)
+        : State(state)
+    { }
+
+    void Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx) override;
+
+private:
+    std::shared_ptr<TAskState<T>> State;
+};
+
+template<typename T>
+void TAsk<T>::Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx) {
+    State->MessageId = messageId;
+    State->Blob = std::move(blob);
+    State->Handle.resume();
+    ctx->Send<TPoison>(ctx->Self());
+}
+
 } // namespace NActors
 } // namespace NNet
