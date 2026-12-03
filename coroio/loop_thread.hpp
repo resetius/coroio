@@ -129,6 +129,7 @@ public:
      * @throws The exception that ended the loop, if there was one; only the first call after it.
      */
     void Join() {
+        assert(Thread_.get_id() != std::this_thread::get_id() && "a loop cannot join its own thread");
         if (Thread_.joinable()) {
             Thread_.join();
         }

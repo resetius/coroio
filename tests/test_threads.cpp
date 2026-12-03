@@ -13,6 +13,7 @@
 
 #include <coroio/all.hpp>
 #include <coroio/grow_mailbox.hpp>
+#include <coroio/loop_pool.hpp>
 #include <coroio/loop_thread.hpp>
 #include <coroio/run_queue.hpp>
 
@@ -573,6 +574,7 @@ namespace {
 // Poll() fails on request, as a backend does when its system call fails
 struct TFailingPoller : TSelect {
     void Poll() {
+        ++Polls;
         if (Fail.load()) {
             throw std::runtime_error("poll failed");
         }
@@ -580,6 +582,8 @@ struct TFailingPoller : TSelect {
     }
 
     std::atomic<bool> Fail = false;
+    // Plain: read by the owner after Join, so TSan reports a loop that was not joined
+    int Polls = 0;
 };
 
 } // namespace
@@ -871,6 +875,40 @@ void test_loop_thread_destroys_unstarted_tasks() {
     ASSERT_EQ(destroyed.load(), 100);
 }
 
+// Join waits for every loop and rethrows the exception that ended one of them
+void test_loop_pool_stop_and_join() {
+    {
+        TLoopPool<TSelect> pool(3);
+        ASSERT_EQ(pool.Size(), 3u);
+        ASSERT_NE(&pool.Poller(0), &pool.Poller(2));
+        pool.Start();
+        pool.Stop();
+        pool.Join();
+    }
+    {
+        TLoopPool<TFailingPoller> pool(3);
+        pool.Poller(0).Fail.store(true);
+        pool.Start();
+        pool.Stop();
+        std::string error;
+        try {
+            pool.Join();
+        } catch (const std::runtime_error& ex) {
+            error = ex.what();
+        }
+        ASSERT_STREQ(error.c_str(), "poll failed");
+        // The loops after the failed one are joined too
+        ASSERT_GT(pool.Poller(2).Polls, 0);
+        pool.Join();
+    }
+    {
+        // The destructor stops and joins the loops, and drops their exceptions
+        TLoopPool<TFailingPoller> pool(3);
+        pool.Poller(1).Fail.store(true);
+        pool.Start();
+    }
+}
+
 #endif // _WIN32
 
 void test_run_queue_fifo_and_capacity() {
@@ -1014,6 +1052,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(my_unit_poller, test_loop_thread_destroys_unstarted_tasks);
     ADD_TEST(my_unit_poller, test_grow_mailbox_wakes_consumer);
     ADD_TEST(my_unit_poller, test_grow_mailbox_stop_under_load);
+    ADD_TEST(unit_test, test_loop_pool_stop_and_join);
 #endif
 
     return RUN_ALL_TESTS();
