@@ -324,6 +324,43 @@ void test_pool_handler_exceptions() {
     ASSERT_EQ(faults.Unregistered.load(), 1);
 }
 
+// Sends itself the next message until it is told to stop: its loop never runs out of work
+class TSpinner : public IActor {
+public:
+    explicit TSpinner(std::atomic<bool>& stop)
+        : Stop(stop)
+    { }
+
+    void Receive(TMessageId, TBlob, TActorContext::TPtr ctx) override {
+        if (Stop.load()) {
+            ctx->Send<TPoison>(ctx->Self());
+        } else {
+            ctx->Send<TCount>(ctx->Self());
+        }
+    }
+
+    std::atomic<bool>& Stop;
+};
+
+// A loop that always has an actor to run still polls between its passes: a task submitted to it runs
+template<typename TPoller>
+void test_pool_busy_loop_polls() {
+    std::atomic<bool> stop = false;
+    std::atomic<bool> ran = false;
+    TRunningPool<TPoller> running(1);
+    const auto id = running.System.Register(std::make_unique<TSpinner>(stop));
+    running.System.template Send<TCount>(id, id);
+    running.Pool.Submit([](std::atomic<bool>& ran) -> TFuture<void, TLazyDetachedPolicy> {
+        ran.store(true);
+        co_return;
+    }(ran));
+    running.Pool.Start();
+    const bool polled = WaitFor([&] { return ran.load(); });
+    stop.store(true);
+    ASSERT_TRUE(WaitFor([&] { return running.System.ActorsSize() == 0; }));
+    ASSERT_TRUE(polled);
+}
+
 struct TWhat {
     static constexpr TMessageId MessageId = 501;
 };
@@ -448,6 +485,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(unit_test, test_pool_register_and_poison_from_threads);
     ADD_TEST(unit_test, test_pool_spreads_work);
     ADD_TEST(unit_test, test_pool_handler_exceptions);
+    ADD_TEST(my_unit_poller, test_pool_busy_loop_polls);
     ADD_TEST(unit_test, test_pool_unsupported_features_abort);
     ADD_TEST(unit_test, test_pool_rejects_bad_size);
 #endif
