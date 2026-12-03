@@ -52,6 +52,15 @@ TActorId TActorSystem::Emplace(TLocalActorId id, TCookie cookie, IActor::TPtr ac
     return actorId;
 }
 
+void TActorSystem::ScheduleFlush(TNodeId nodeId, TNodeState& state) {
+    if (state.Flags.IsReady == 0) {
+        state.Flags.IsReady = 1;
+        ReadyNodes.Push(TNodeId{nodeId});
+    }
+
+    YieldNotify();
+}
+
 void TActorSystem::Send(TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob)
 {
     if (recipient.NodeId() != NodeId_) {
@@ -66,12 +75,7 @@ void TActorSystem::Send(TActorId sender, TActorId recipient, TMessageId messageI
             .MessageId = messageId,
             .Blob = std::move(blob)
         });
-        if (maybeRemote.Flags.IsReady == 0) {
-            maybeRemote.Flags.IsReady = 1;
-            ReadyNodes.Push(recipient.NodeId());
-        }
-
-        YieldNotify();
+        ScheduleFlush(recipient.NodeId(), maybeRemote);
         return;
     }
     auto to = recipient.ActorId();
@@ -111,12 +115,7 @@ IOutputStream* TActorSystem::RemoteStream(TActorId recipient) {
         return nullptr;
     }
     // The flush runs from the loop, after the caller has written its frame.
-    if (maybeRemote.Flags.IsReady == 0) {
-        maybeRemote.Flags.IsReady = 1;
-        ReadyNodes.Push(recipient.NodeId());
-    }
-
-    YieldNotify();
+    ScheduleFlush(recipient.NodeId(), maybeRemote);
     return maybeRemote.Node.get();
 }
 
