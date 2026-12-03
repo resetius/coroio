@@ -175,6 +175,11 @@ private:
     IOutputStream* RemoteStream(TActorId recipient) override;
     void DropLocalMessage(TActorId recipient) override;
 
+    // One thread: a handler of this system resumes the asker after the asker has suspended
+    void Resume(THandle handle) override {
+        handle.resume();
+    }
+
     TVoidTask OutboundServe(int id) {
         Nodes[id].Node->StartConnect();
         while (true) {

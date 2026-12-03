@@ -83,6 +83,16 @@ public:
         NextThread_ = (NextThread_ + 1) % Threads_.size();
     }
 
+    /// Starts `task` on loop `index`, see `TLoopThread::Submit()`. Any thread.
+    void Submit(size_t index, TFuture<void, TLazyDetachedPolicy>&& task) {
+        Threads_[index]->Submit(std::move(task));
+    }
+
+    /// Resumes `handle` on loop `index`, see `TLoopThread::Post()`. Any thread.
+    void Post(size_t index, std::coroutine_handle<> handle) {
+        Threads_[index]->Post(handle);
+    }
+
 private:
     std::vector<std::unique_ptr<TLoopThread<TPoller>>> Threads_;
     size_t NextThread_ = 0;

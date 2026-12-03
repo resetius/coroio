@@ -154,69 +154,25 @@ std::unique_ptr<TTestEngine> MakeSingleThreadEngine() {
 }
 
 #ifndef _WIN32
-// The test body reaches the pool through IActorRuntime, as it reaches TActorSystem
-class TPoolOutside final : public IActorRuntime {
-public:
-    explicit TPoolOutside(TPoolActorSystem<TDefaultPoller>& system)
-        : IActorRuntime(nullptr, 1)
-        , System(system)
-    { }
-
-    using IActorRuntime::Send;
-    void Send(TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob) override {
-        System.Send(sender, recipient, messageId, std::move(blob));
-    }
-
-    TActorId Register(IActor::TPtr actor) override {
-        return System.Register(std::move(actor));
-    }
-
-    using IActorRuntime::Schedule;
-    NActors::TEvent Schedule(TTime, TActorId, TActorId, TMessageId, TBlob) override {
-        throw std::logic_error("the pool does not schedule yet");
-    }
-
-    void Cancel(NActors::TEvent) override {
-        throw std::logic_error("the pool does not schedule yet");
-    }
-
-private:
-    void AddPendingFuture(TLocalActorId, TFuture<void>&&) override {
-        throw std::logic_error("no handler runs here");
-    }
-
-    IOutputStream* RemoteStream(TActorId) override {
-        throw std::logic_error("the pool is local");
-    }
-
-    void DropLocalMessage(TActorId) override {
-        throw std::logic_error("the pool is local");
-    }
-
-    TPoolActorSystem<TDefaultPoller>& System;
-};
-
 class TPoolEngine final : public TTestEngine {
 public:
     TPoolEngine()
         : Pool(4)
-        , System(std::make_unique<TPoolActorSystem<TDefaultPoller>>(Pool))
-        , Outside(*System)
+        , System(Pool)
     { }
 
     ~TPoolEngine() override {
         Pool.Stop();
         Pool.Join();
-        // Before Outside: a blob left in a mailbox frees itself through the allocator of Outside
-        System.reset();
     }
 
+    // The test body runs outside the pool: Register, Send, Schedule and Cancel of loop 0 work from any thread
     IActorRuntime& Runtime() override {
-        return Outside;
+        return System.Home();
     }
 
     size_t ActorsSize() const override {
-        return System->ActorsSize();
+        return System.ActorsSize();
     }
 
     void Serve() override {
@@ -233,8 +189,7 @@ public:
 
 private:
     TLoopPool<TDefaultPoller> Pool;
-    std::unique_ptr<TPoolActorSystem<TDefaultPoller>> System;
-    TPoolOutside Outside;
+    TPoolActorSystem<TDefaultPoller> System;
 };
 
 std::unique_ptr<TTestEngine> MakePoolEngine() {
@@ -402,11 +357,11 @@ class TResponderActor : public ICoroActor {
     TFuture<void> CoReceive(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx) override {
         std::cerr << "Responder Received message from: " << ctx->Sender().ToString() << "\n";
         co_await ctx->Sleep(std::chrono::milliseconds(1000));
-        ctx->Send<TPongMessage>(ctx->Sender());
-
         ctx->Send<TPoison>(ctx->Self());
         std::cerr << "PoisonPill sent\n";
 
+        // Last: on the pool the asker prints on another thread as soon as it has the reply
+        ctx->Send<TPongMessage>(ctx->Sender());
         co_return;
     }
 };
@@ -457,7 +412,7 @@ struct TAsyncWorker : IBehaviorActor, TBehavior<TAsyncWorker, TAsyncWork> {
 };
 
 struct TAsyncBoss : IBehaviorActor, TBehavior<TAsyncBoss, TAsyncGo, TAsyncDone> {
-    TAsyncBoss(std::vector<TActorId> workers, int& done) : Workers(std::move(workers)), Done(done) { Become(this); }
+    TAsyncBoss(std::vector<TActorId> workers, std::atomic<int>& done) : Workers(std::move(workers)), Done(done) { Become(this); }
     void Receive(TAsyncGo&&, TBlob, TActorContext::TPtr ctx) {
         for (auto w : Workers) {
             ctx->Send<TAsyncWork>(w);
@@ -466,7 +421,7 @@ struct TAsyncBoss : IBehaviorActor, TBehavior<TAsyncBoss, TAsyncGo, TAsyncDone> 
     void Receive(TAsyncDone&&, TBlob, TActorContext::TPtr) { ++Done; }
     void HandleUnknownMessage(TMessageId, TBlob, TActorContext::TPtr) {}
     std::vector<TActorId> Workers;
-    int& Done;
+    std::atomic<int>& Done;
 };
 
 // Async handlers of several actors serving one sender must all complete:
@@ -479,13 +434,13 @@ void test_async_handler_scatter_gather(TEngineFactory makeEngine) {
     for (int i = 0; i < 4; ++i) {
         workers.push_back(actorSystem.Register(std::make_unique<TAsyncWorker>()));
     }
-    int done = 0;
+    std::atomic<int> done = 0;
     auto boss = actorSystem.Register(std::make_unique<TAsyncBoss>(workers, done));
     actorSystem.Send<TAsyncGo>(boss, boss);
     engine->Serve();
 
     engine->RunUntil([&] { return done == 4; }, std::chrono::milliseconds(200));
-    ASSERT_EQ(done, 4);
+    ASSERT_EQ(done.load(), 4);
 }
 
 class TSingleShotActor : public IActor {
@@ -543,7 +498,7 @@ void test_schedule_cancel(TEngineFactory makeEngine) {
 
 class TSleeper : public ICoroActor {
 public:
-    explicit TSleeper(bool& asleep)
+    explicit TSleeper(std::atomic<bool>& asleep)
         : Asleep(asleep)
     { }
 
@@ -552,19 +507,19 @@ public:
         co_await ctx->Sleep(std::chrono::hours(1));
     }
 
-    bool& Asleep;
+    std::atomic<bool>& Asleep;
 };
 
 // The frame of a suspended handler frees its context when the system is destroyed:
 // the context arena must still be alive then (a use-after-free under ASan otherwise).
 void test_system_destroyed_while_handler_sleeps(TEngineFactory makeEngine) {
-    bool asleep = false;
+    std::atomic<bool> asleep = false;
     auto engine = makeEngine();
     auto& actorSystem = engine->Runtime();
     auto sleeper = actorSystem.Register(std::make_unique<TSleeper>(asleep));
     actorSystem.Send<TPingMessage>(sleeper, sleeper);
     engine->Serve();
-    ASSERT_TRUE(engine->RunUntil([&] { return asleep; }));
+    ASSERT_TRUE(engine->RunUntil([&] { return asleep.load(); }));
 }
 
 struct TValueMessage {
@@ -700,6 +655,10 @@ private:
 
     void DropLocalMessage(TActorId recipient) override {
         Dropped.push_back(recipient);
+    }
+
+    void Resume(THandle handle) override {
+        handle.resume();
     }
 };
 
@@ -3623,6 +3582,13 @@ int main(int argc, char** argv) {
     ADD_TEST(engine_test, test_slot_reuse_under_sends);
 #ifndef _WIN32
     // The other engine tests come to the pool with handlers that suspend and with Schedule
+    ADD_TEST(pool_engine_test, test_ping_pong);
+    ADD_TEST(pool_engine_test, test_ask_respond);
+    ADD_TEST(pool_engine_test, test_async_handler_scatter_gather);
+    ADD_TEST(pool_engine_test, test_schedule);
+    ADD_TEST(pool_engine_test, test_schedule_cancel);
+    ADD_TEST(pool_engine_test, test_system_destroyed_while_handler_sleeps);
+    ADD_TEST(pool_engine_test, test_actor_context_register_schedule_cancel);
     ADD_TEST(pool_engine_test, test_sync_ping_pong);
     ADD_TEST(pool_engine_test, test_ring_of_actors);
     ADD_TEST(pool_engine_test, test_actor_lifecycle);
