@@ -105,6 +105,11 @@ public:
     virtual void Serve() = 0;
     /// Runs the engine until `ready()` holds or `timeout` passes; returns `ready()`.
     virtual bool RunUntil(const std::function<bool()>& ready, std::chrono::milliseconds timeout = std::chrono::seconds(30)) = 0;
+
+    /// Runs the engine until no actor is left.
+    bool RunUntilIdle(std::chrono::milliseconds timeout = std::chrono::seconds(30)) {
+        return RunUntil([this] { return ActorsSize() == 0; }, timeout);
+    }
 };
 
 using TEngineFactory = std::unique_ptr<TTestEngine> (*)();
@@ -206,7 +211,7 @@ private:
 void test_actor_context_notifier_factory(TEngineFactory makeEngine) {
     auto engine = makeEngine();
     auto& system = engine->Runtime();
-    // After the engine: the notifiers die before the poller
+    // Declared after the engine, so destroyed before it: the notifiers die before the system and its poller
     TNotifierActorState first;
     TNotifierActorState second;
     const auto firstId = system.Register(std::make_unique<TNotifierActor>(first));
@@ -327,7 +332,7 @@ void test_ping_pong(TEngineFactory makeEngine) {
 
     engine->Serve();
 
-    ASSERT_TRUE(engine->RunUntil([&] { return engine->ActorsSize() == 0; }));
+    ASSERT_TRUE(engine->RunUntilIdle());
 }
 
 void test_ask_respond(TEngineFactory makeEngine) {
@@ -343,7 +348,7 @@ void test_ask_respond(TEngineFactory makeEngine) {
 
     engine->Serve();
 
-    ASSERT_TRUE(engine->RunUntil([&] { return engine->ActorsSize() == 0; }));
+    ASSERT_TRUE(engine->RunUntilIdle());
 }
 
 struct TAsyncWork { static constexpr TMessageId MessageId = 400; };
@@ -413,7 +418,7 @@ void test_schedule(TEngineFactory makeEngine) {
     engine->Serve();
     actorSystem.Schedule<TPingMessage>(later, pingActorId, pingActorId);
 
-    ASSERT_TRUE(engine->RunUntil([&] { return engine->ActorsSize() == 0; }));
+    ASSERT_TRUE(engine->RunUntilIdle());
 
     auto elapsed = std::chrono::steady_clock::now() - now;
     std::cerr << "Elapsed time: " << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms\n";
@@ -437,7 +442,7 @@ void test_schedule_cancel(TEngineFactory makeEngine) {
 
     actorSystem.Schedule<TPingMessage>(later, pingActorId, pingActorId);
 
-    ASSERT_TRUE(engine->RunUntil([&] { return engine->ActorsSize() == 0; }));
+    ASSERT_TRUE(engine->RunUntilIdle());
 
     auto elapsed = std::chrono::steady_clock::now() - now;
     std::cerr << "Elapsed time: " << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms\n";
@@ -517,7 +522,7 @@ void test_actor_context_register_schedule_cancel(TEngineFactory makeEngine) {
     auto user = actorSystem.Register(std::make_unique<TRuntimeUser>(values));
     actorSystem.Send<TValueMessage>(user, user);
     engine->Serve();
-    ASSERT_TRUE(engine->RunUntil([&] { return engine->ActorsSize() == 0; }));
+    ASSERT_TRUE(engine->RunUntilIdle());
     ASSERT_EQ(values, (std::vector<int>{1, 3}));
 }
 
