@@ -177,17 +177,35 @@ private:
         Loop_.Stop();
     }
 
+    // Tasks and handles run between two turns of the poller. A coroutine that posts itself would
+    // keep an unbounded pass going, away from the sockets, the timers and Stop().
+    static constexpr size_t WorkPerPass = 256;
+
     TFuture<void> WaitTask() {
         while (true) {
             co_await TaskNotifier_.Wait();
-            while (auto work = Inbox_.Pop()) {
-                if (auto* task = std::get_if<TLazyTask>(&*work)) {
-                    std::move(*task).Start(&Loop_.Poller());
-                } else {
-                    std::get<std::coroutine_handle<>>(*work).resume();
-                }
+            while (RunPass()) {
+                // Not Wait(): it reads a pending signal at once. Not Yield() either: resumed by the
+                // timers, it fires again in the same round of them, and the poller never polls.
+                co_await Loop_.Poller().Sleep(TClock::now());
             }
         }
+    }
+
+    // Returns whether it stopped at the limit, with more work maybe waiting
+    bool RunPass() {
+        for (size_t done = 0; done < WorkPerPass; ++done) {
+            auto work = Inbox_.Pop();
+            if (!work) {
+                return false;
+            }
+            if (auto* task = std::get_if<TLazyTask>(&*work)) {
+                std::move(*task).Start(&Loop_.Poller());
+            } else {
+                std::get<std::coroutine_handle<>>(*work).resume();
+            }
+        }
+        return true;
     }
 
     TLoop<TPoller> Loop_;

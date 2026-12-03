@@ -875,6 +875,36 @@ void test_loop_thread_destroys_unstarted_tasks() {
     ASSERT_EQ(destroyed.load(), 100);
 }
 
+// A coroutine that posts itself again and again leaves its loop to the poller between passes:
+// a timer of the loop fires meanwhile
+template<typename TPoller>
+void test_loop_thread_self_post_does_not_starve() {
+    std::atomic<bool> stop = false;
+    std::atomic<bool> stopped = false;
+    std::atomic<bool> fired = false;
+    TLoopThread<TPoller> io;
+    // Lazy: it posts itself from a resume, after its ramp has returned (see Post)
+    io.Submit([](TLoopThread<TPoller>& io, std::atomic<bool>& stop, std::atomic<bool>& stopped) -> TFuture<void, TLazyDetachedPolicy> {
+        while (!stop.load()) {
+            co_await TSwitchTo<TPoller>{io};
+        }
+        stopped.store(true);
+    }(io, stop, stopped));
+    io.Submit([](TPoller& poller, std::atomic<bool>& fired) -> TFuture<void, TLazyDetachedPolicy> {
+        co_await poller.Sleep(std::chrono::milliseconds(10));
+        fired.store(true);
+    }(io.Poller(), fired));
+    io.Start();
+    const bool timerFired = WaitFor([&] { return fired.load(); });
+    stop.store(true);
+    // It ends on the loop before the loop stops: left in the inbox, a detached coroutine leaks
+    const bool yielderEnded = WaitFor([&] { return stopped.load(); });
+    io.Stop();
+    io.Join();
+    ASSERT_TRUE(timerFired);
+    ASSERT_TRUE(yielderEnded);
+}
+
 // Join waits for every loop and rethrows the exception that ended one of them
 void test_loop_pool_stop_and_join() {
     {
@@ -1050,6 +1080,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(unit_test, test_loop_thread_calls_failure_hook);
     ADD_TEST(my_unit_poller, test_loop_thread_submit_and_post);
     ADD_TEST(my_unit_poller, test_loop_thread_destroys_unstarted_tasks);
+    ADD_TEST(my_unit_poller, test_loop_thread_self_post_does_not_starve);
     ADD_TEST(my_unit_poller, test_grow_mailbox_wakes_consumer);
     ADD_TEST(my_unit_poller, test_grow_mailbox_stop_under_load);
     ADD_TEST(unit_test, test_loop_pool_stop_and_join);
