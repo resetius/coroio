@@ -14,6 +14,7 @@
 #include <coroio/all.hpp>
 #include <coroio/grow_mailbox.hpp>
 #include <coroio/loop_thread.hpp>
+#include <coroio/run_queue.hpp>
 
 #include "testlib.h"
 
@@ -872,6 +873,99 @@ void test_loop_thread_destroys_unstarted_tasks() {
 
 #endif // _WIN32
 
+void test_run_queue_fifo_and_capacity() {
+    TRunQueue queue;
+    ASSERT_EQ(queue.Pop(), 0u);
+    for (uint32_t id = 1; id <= TRunQueue::Capacity; ++id) {
+        ASSERT_TRUE(queue.Push(id));
+    }
+    ASSERT_FALSE(queue.Push(1000));
+    ASSERT_EQ(queue.Size(), TRunQueue::Capacity);
+    for (uint32_t id = 1; id <= 10; ++id) {
+        ASSERT_EQ(queue.Pop(), id);
+    }
+    // The freed cells take new ids at the tail, past the wrap of the ring
+    for (uint32_t id = 1001; id <= 1010; ++id) {
+        ASSERT_TRUE(queue.Push(id));
+    }
+    for (uint32_t id = 11; id <= TRunQueue::Capacity; ++id) {
+        ASSERT_EQ(queue.Pop(), id);
+    }
+    for (uint32_t id = 1001; id <= 1010; ++id) {
+        ASSERT_EQ(queue.Pop(), id);
+    }
+    ASSERT_EQ(queue.Pop(), 0u);
+}
+
+void test_run_queue_steals_older_half() {
+    TRunQueue victim;
+    TRunQueue thief;
+    for (uint32_t id = 1; id <= 5; ++id) {
+        ASSERT_TRUE(victim.Push(id));
+    }
+    ASSERT_EQ(victim.StealInto(thief), 3u);
+    ASSERT_EQ(thief.Pop(), 1u);
+    ASSERT_EQ(thief.Pop(), 2u);
+    ASSERT_EQ(thief.Pop(), 3u);
+    ASSERT_EQ(thief.Pop(), 0u);
+    ASSERT_EQ(victim.Pop(), 4u);
+    ASSERT_EQ(victim.StealInto(thief), 1u);
+    ASSERT_EQ(thief.Pop(), 5u);
+    ASSERT_EQ(victim.StealInto(thief), 0u);
+}
+
+// Workers push to, pop from and steal into their own queues, as the loops of the actor pool
+// do: every queue is an owner's queue, a thief's target and a victim. Each id is taken once.
+void test_run_queue_steal_race() {
+    constexpr uint32_t workers = 4;
+    constexpr uint32_t perWorker = 50000;
+    constexpr uint32_t total = workers * perWorker;
+    std::vector<TRunQueue> queues(workers);
+    std::vector<std::atomic<uint8_t>> taken(total + 1);
+    std::atomic<uint32_t> takenCount = 0;
+    // A lost id would keep the workers looking for it: stop them and report it
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    std::vector<std::thread> threads;
+    for (uint32_t w = 0; w < workers; ++w) {
+        threads.emplace_back([&, w] {
+            auto& own = queues[w];
+            auto take = [&](uint32_t id) {
+                taken[id].fetch_add(1, std::memory_order_relaxed);
+                takenCount.fetch_add(1, std::memory_order_relaxed);
+            };
+            uint32_t next = w * perWorker + 1;
+            const uint32_t last = (w + 1) * perWorker;
+            uint32_t victim = w;
+            for (uint32_t spins = 1; takenCount.load(std::memory_order_relaxed) < total; ++spins) {
+                if (spins % 4096 == 0 && std::chrono::steady_clock::now() > deadline) {
+                    break;
+                }
+                // More pushes than pops: the queue fills up, and the others find something to steal
+                for (int i = 0; i < 3 && next <= last && own.Push(next); ++i) {
+                    ++next;
+                }
+                if (auto id = own.Pop()) {
+                    take(id);
+                    continue;
+                }
+                victim = (victim + 1) % workers;
+                if (victim != w && queues[victim].StealInto(own)) {
+                    // The rest stays in the queue, for others to steal again
+                    if (auto id = own.Pop()) {
+                        take(id);
+                    }
+                }
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    for (uint32_t id = 1; id <= total; ++id) {
+        ASSERT_EQ(taken[id].load(), 1) << id;
+    }
+}
+
 #define TEST_SUITE_NAME "test_threads"
 
 #define my_unit_test(f, a) RegisterTest(#f, #a, f<a>)
@@ -908,6 +1002,9 @@ int main(int argc, char* argv[]) {
     ADD_TEST(unit_test, test_grow_mailbox_many_producers);
     ADD_TEST(unit_test, test_grow_mailbox_growth_race);
     ADD_TEST(unit_test, test_grow_mailbox_causal_order);
+    ADD_TEST(unit_test, test_run_queue_fifo_and_capacity);
+    ADD_TEST(unit_test, test_run_queue_steals_older_half);
+    ADD_TEST(unit_test, test_run_queue_steal_race);
 #ifndef _WIN32
     ADD_TEST(my_unit_poller, test_loop_thread_runs_coroutines);
     ADD_TEST(my_unit_poller, test_loop_thread_stop);
