@@ -298,6 +298,9 @@ private:
             uint32_t IsReady : 1 = 0;
         } Flags = {};
     };
+    /// Queues the node for a flush and wakes the loop up; the flush runs on a later pass of the loop.
+    // Forced inline: g++ 15 keeps it out of line otherwise, 2 more instructions per remote send.
+    [[gnu::always_inline]] inline void ScheduleFlush(TNodeId nodeId, TNodeState& state);
     std::vector<TNodeState> Nodes;
     TUnboundedVectorQueue<TNodeId> ReadyNodes;
 
