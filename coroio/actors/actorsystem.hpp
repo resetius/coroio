@@ -577,12 +577,10 @@ inline void* TActorContext::operator new(size_t size, TActorSystem* actorSystem)
     return actorSystem->AllocateActorContext();
 }
 
-inline void TActorContext::operator delete(void* ptr) {
-    if (ptr) {
-        auto* self = static_cast<TActorContext*>(ptr);
-        auto* actorSystem = self->ActorSystem;
-        actorSystem->DeallocateActorContext(self);
-    }
+inline void TActorContext::operator delete(TActorContext* self, std::destroying_delete_t) {
+    auto* actorSystem = self->ActorSystem;
+    self->~TActorContext();
+    actorSystem->DeallocateActorContext(self);
 }
 
 } // namespace NActors

@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <memory>
+#include <new>
 #include <coroio/corochain.hpp>
 #include <coroio/notifier.hpp>
 #include "messages.hpp"
@@ -346,7 +347,9 @@ public:
 
     static void* operator new(size_t) = delete;
     static void* operator new(size_t size, TActorSystem* actorSystem);
-    static void operator delete(void* ptr);
+    // Destroying: it reads ActorSystem, and a plain operator delete runs after the object's lifetime,
+    // when g++ may have dropped the store of ActorSystem (-flifetime-dse): a crash under -O3.
+    static void operator delete(TActorContext* self, std::destroying_delete_t);
 
 private:
     TActorContext(TActorId sender, TActorId self, TActorSystem* actorSystem)

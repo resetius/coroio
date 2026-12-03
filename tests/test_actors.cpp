@@ -874,6 +874,13 @@ void test_behavior_actor() {
     ASSERT_NO_FATAL_FAILURE(check());
 }
 
+void test_context_freed_with_inlined_lifetime() {
+    // g++ -O2 sees the whole lifetime of this context: an operator delete that read it after
+    // the lifetime ended found the store of its pointer dropped (-flifetime-dse) and crashed.
+    TActorSystem actorSystem(nullptr);
+    TActorContext::TPtr ctx(new (&actorSystem) TMockActorContext(TActorId(), TActorId(), &actorSystem));
+}
+
 void test_envelope_reader() {
     TAllocator alloc;
     TZeroCopyEnvelopeReader reader(64);
@@ -2675,6 +2682,7 @@ int main(int argc, char** argv) {
     ADD_TEST(unit_test, test_behavior);
     ADD_TEST(unit_test, test_local_message);
     ADD_TEST(unit_test, test_behavior_actor);
+    ADD_TEST(unit_test, test_context_freed_with_inlined_lifetime);
     ADD_TEST(unit_test, test_intrusive_list);
     ADD_TEST(unit_test, test_node_reconnects_to_dead_peer);
     ADD_TEST(unit_test, test_node_drops_failed_serialization);
