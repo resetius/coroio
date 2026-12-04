@@ -164,7 +164,8 @@ public:
     void Send(TActorId sender, TActorId recipient, Args&&... args) {
         if constexpr (!is_local_message_v<T>) {
             if (recipient.NodeId() != NodeId_) {
-                // Not through RemoteStream: from outside the loops the stream releases the lock if the writer throws
+                // Not through RemoteStream, which aborts off the thread of loop 0: a stream of its own, and a
+                // sender outside the loops drains the node itself
                 if (auto* node = NodeOf(recipient)) {
                     {
                         typename TPoolNode<TPoller>::TFrames frames(*node);

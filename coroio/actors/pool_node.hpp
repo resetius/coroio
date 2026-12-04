@@ -8,6 +8,7 @@
 #include <coroio/loop_pool.hpp>
 
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <coroutine>
 #include <cstdio>
@@ -160,10 +161,10 @@ public:
         TFrames(const TFrames&) = delete;
         TFrames& operator=(const TFrames&) = delete;
 
-        /// Starts a frame into `node` and takes its lock now; gives back a lock that a frame of the
-        /// current node holds
+        /// Starts a frame into `node` and takes its lock now. The previous frame was committed or
+        /// released (`SendFar` releases a frame that throws, see `AbandonRemoteStream`).
         void Begin(TPoolNode& node) {
-            Release();
+            assert(!Locked_ && "the previous frame holds the lock");
             Node_ = &node;
             Node_->Lock_.lock();
             Locked_ = true;
