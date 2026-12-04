@@ -7,8 +7,17 @@
 
 #include <coroio/address.hpp>
 #include <coroio/dns/resolver.hpp>
+#include <coroio/sockutils.hpp>
 
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <iostream>
 #include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace NNet {
 namespace NActors {
@@ -32,6 +41,120 @@ public:
     /// Returns the remote host:port this node connects to.
     virtual THostPort GetHostPort() const = 0;
 };
+
+/// A payload that the writer of a node puts into its frame before the frame goes to the socket,
+/// at `Offset` of the buffer of the frames (see `TMessagesFactory::RegisterPayloadWriter`).
+struct TDeferredPayload {
+    size_t Offset = 0;
+    uint32_t Size = 0;
+    // Taken when the frame is framed: the writer does not read the factory
+    TMessagesFactory::TPayloadWrite Write = nullptr;
+    TBlob Blob;
+};
+
+/**
+ * @brief Frames `envelope` into `stream`; the payload of a Near object of a type with a payload
+ *        writer is left to `deferred`, unless it is null.
+ *
+ * The frame keeps its place among the frames around it, with a hole for the payload that
+ * `WritePayloads` fills later. All other payloads are serialized here.
+ *
+ * @param position The offset of the next `Acquire` of `stream` in the buffer of its frames.
+ * @throws std::invalid_argument if the message id overlaps the padding bits of `THeader::MessageId`,
+ *         and what sizing or serializing the payload throws; nothing is committed then.
+ */
+template<typename TStream>
+void FrameEnvelope(TStream& stream, TMessagesFactory& factory, TEnvelope&& envelope, size_t position, std::vector<TDeferredPayload>* deferred) {
+    // Empty blobs skip the factory and its compile-time check of the id
+    if (envelope.MessageId > MaxMessageId) [[unlikely]] {
+        throw std::invalid_argument("message id " + std::to_string(envelope.MessageId)
+            + " overlaps the padding bits of THeader::MessageId");
+    }
+    auto blob = std::move(envelope.Blob);
+    uint32_t padding = 0;
+    uint32_t payload = 0;
+    const TMessagesFactory::TPayloadWriter* writer = nullptr;
+    if (blob.Size > 0) {
+        if (deferred && blob.Type == TBlob::PointerType::Near) {
+            writer = factory.PayloadWriter(envelope.MessageId);
+        }
+        if (writer) {
+            // Sized here: an invalid object throws to the sender, as with TNode
+            payload = writer->Size(blob);
+        } else {
+            // TODO: a blob already in Far form (a received non-POD message Forward-ed to another
+            // node) is serialized again as if it held a T object; pass such blobs through as bytes.
+            blob = factory.SerializeFar(envelope.MessageId, std::move(blob));
+            payload = blob.Size;
+        }
+        const size_t alignment = factory.PayloadAlignment(envelope.MessageId);
+        if (alignment > 1) {
+            padding = PayloadPadding(stream.Offset(), alignment);
+        }
+    }
+    THeader data{
+        .Sender = envelope.Sender,
+        .Recipient = envelope.Recipient,
+        .MessageId = envelope.MessageId | (padding << HeaderPaddingShift),
+        .Size = payload
+    };
+    const size_t size = sizeof(data) + padding + payload;
+    auto buf = stream.Acquire(size);
+    std::memcpy(buf.data(), &data, sizeof(data));
+    std::memset(buf.data() + sizeof(data), 0, padding);
+    if (writer) {
+        deferred->push_back(TDeferredPayload{
+            .Offset = position + sizeof(data) + padding,
+            .Size = payload,
+            .Write = writer->Write,
+            .Blob = std::move(blob),
+        });
+    } else if (payload > 0) {
+        std::memcpy(buf.data() + sizeof(data) + padding, blob.Data.get(), payload);
+    }
+    stream.Commit(size);
+}
+
+/// Writes the payloads of `deferred` into their holes in `data`, the buffer of their frames,
+/// and destroys their objects.
+inline void WritePayloads(char* data, std::vector<TDeferredPayload>& deferred) noexcept {
+    for (const auto& payload : deferred) {
+        payload.Write(payload.Blob, std::span<char>(data + payload.Offset, payload.Size));
+    }
+    deferred.clear();
+}
+
+/**
+ * @brief Connects `socket` to `hostPort` and writes the filler frame of `offset` (see `WriteFiller`),
+ *        trying again after a 1 s back-off until it succeeds.
+ *
+ * `socket` gets a new socket from `socketFactory` for every attempt.
+ */
+template<typename TPoller>
+TFuture<void> ConnectNode(TPoller& poller, TResolver& resolver, const std::function<typename TPoller::TSocket(TAddress&)>& socketFactory,
+    THostPort& hostPort, typename TPoller::TSocket& socket, uint64_t offset)
+{
+    // printf: the loops of a pool connect at once, and operator<< on one stream from two threads is a data race in libc++
+    std::printf("Connecting to %s\n", hostPort.ToString().c_str());
+    while (true) {
+        try {
+            TAddress addr = co_await hostPort.Resolve(resolver);
+            socket = socketFactory(addr);
+            // Small messages (acks) must not wait for Nagle and delayed ACK.
+            socket.SetNoDelay();
+            co_await socket.Connect(addr);
+            char filler[MaxFillerSize];
+            if (const size_t size = WriteFiller(filler, offset)) {
+                co_await TByteWriter(socket).Write(filler, size);
+            }
+            std::printf("Connected to %s\n", hostPort.ToString().c_str());
+            co_return;
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "Error connecting to %s: %s\n", hostPort.ToString().c_str(), ex.what());
+        }
+        co_await poller.Sleep(std::chrono::milliseconds(1000));
+    }
+}
 
 /**
  * @brief Concrete `INode` implementation for a single remote actor-system endpoint.
@@ -76,36 +199,8 @@ public:
 
     // TODO: remove me, envelope needed only for local actors
     void Send(TEnvelope&& envelope) override {
-        // Empty blobs skip the factory and its compile-time check of the id
-        if (envelope.MessageId > MaxMessageId) [[unlikely]] {
-            throw std::invalid_argument("message id " + std::to_string(envelope.MessageId)
-                + " overlaps the padding bits of THeader::MessageId");
-        }
-        auto blob = std::move(envelope.Blob);
-        uint32_t padding = 0;
-        // TODO: a blob already in Far form (a received non-POD message Forward-ed to another
-        // node) is serialized again as if it held a T object; pass such blobs through as bytes.
-        if (blob.Size > 0) {
-            blob = Factory.SerializeFar(envelope.MessageId, std::move(blob));
-            const size_t alignment = Factory.PayloadAlignment(envelope.MessageId);
-            if (alignment > 1) {
-                padding = PayloadPadding(Offset(), alignment);
-            }
-        }
-        THeader data{
-            .Sender = envelope.Sender,
-            .Recipient = envelope.Recipient,
-            .MessageId = envelope.MessageId | (padding << HeaderPaddingShift),
-            .Size = blob.Size
-        };
-        const size_t size = sizeof(data) + padding + blob.Size;
-        auto buf = Acquire(size);
-        std::memcpy(buf.data(), &data, sizeof(data));
-        std::memset(buf.data() + sizeof(data), 0, padding);
-        if (blob.Size > 0) {
-            std::memcpy(buf.data() + sizeof(data) + padding, blob.Data.get(), blob.Size);
-        }
-        Commit(size);
+        // No deferred payloads: every payload is serialized here
+        FrameEnvelope(*this, Factory, std::move(envelope), CommittedBytes, nullptr);
     }
 
     std::span<char> Acquire(size_t size) override {
@@ -179,31 +274,10 @@ private:
         if (!WroteAligned) {
             SentBytes = 0;
         }
-        std::cout << "Connecting to " << HostPort.ToString() << "\n";
-        while (!Connected) {
-            try {
-                //auto deadline = NNet::TClock::now() + std::chrono::milliseconds(5000);
-                TAddress addr = co_await HostPort.Resolve(Resolver);
-                Socket = SocketFactory(addr);
-                // Small messages (acks) must not wait for Nagle and delayed ACK.
-                Socket.SetNoDelay();
-                co_await Socket.Connect(addr /*, deadline*/);
-                // The queued frames are padded for the old stream offset: the filler gives them
-                // the same offsets mod MaxPayloadAlignment in the new stream, and they stay as is.
-                char filler[MaxFillerSize];
-                if (const size_t size = WriteFiller(filler, SentBytes)) {
-                    co_await TByteWriter(Socket).Write(filler, size);
-                }
-                Connected = true;
-                std::cout << "Connected to " << HostPort.ToString() << "\n";
-            } catch (const std::exception& ex) {
-                std::cerr << "Error connecting to " << HostPort.ToString() << ": " << ex.what() << "\n";
-                Connected = false;
-            }
-            if (!Connected) {
-                co_await Poller.Sleep(std::chrono::milliseconds(1000));
-            }
-        }
+        // The queued frames are padded for the old stream offset: the filler gives them
+        // the same offsets mod MaxPayloadAlignment in the new stream, and they stay as is.
+        co_await ConnectNode(Poller, Resolver, SocketFactory, HostPort, Socket, SentBytes);
+        Connected = true;
         // Nothing calls Drain() again for bytes queued while connecting (or left after a send error).
         if (CommittedBytes > 0) {
             StartDrain();

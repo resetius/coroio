@@ -130,53 +130,8 @@ public:
 
     // The framing is the one of TNode::Send; a deferred payload is left to the I/O side
     void Send(TEnvelope&& envelope) override {
-        // Empty blobs skip the factory and its compile-time check of the id
-        if (envelope.MessageId > MaxMessageId) [[unlikely]] {
-            throw std::invalid_argument("message id " + std::to_string(envelope.MessageId)
-                + " overlaps the padding bits of THeader::MessageId");
-        }
         std::lock_guard guard(Lock_);
-        auto blob = std::move(envelope.Blob);
-        uint32_t padding = 0;
-        uint32_t payload = 0;
-        const TMessagesFactory::TPayloadWriter* writer = nullptr;
-        if (blob.Size > 0) {
-            if (blob.Type == TBlob::PointerType::Near) {
-                writer = Factory_.PayloadWriter(envelope.MessageId);
-            }
-            if (writer) {
-                // Sized here: an invalid object throws to the sender, as with TNode
-                payload = writer->Size(blob);
-            } else {
-                blob = Factory_.SerializeFar(envelope.MessageId, std::move(blob));
-                payload = blob.Size;
-            }
-            const size_t alignment = Factory_.PayloadAlignment(envelope.MessageId);
-            if (alignment > 1) {
-                padding = PayloadPadding(Offset(), alignment);
-            }
-        }
-        THeader data{
-            .Sender = envelope.Sender,
-            .Recipient = envelope.Recipient,
-            .MessageId = envelope.MessageId | (padding << HeaderPaddingShift),
-            .Size = payload
-        };
-        const size_t size = sizeof(data) + padding + payload;
-        auto buf = Acquire(size);
-        std::memcpy(buf.data(), &data, sizeof(data));
-        std::memset(buf.data() + sizeof(data), 0, padding);
-        if (writer) {
-            Current_->Deferred.push_back(TDeferredPayload{
-                .Offset = Current_->Size + sizeof(data) + padding,
-                .Size = payload,
-                .Write = writer->Write,
-                .Blob = std::move(blob),
-            });
-        } else if (payload > 0) {
-            std::memcpy(buf.data() + sizeof(data) + padding, blob.Data.get(), payload);
-        }
-        Commit(size);
+        FrameEnvelope(*this, Factory_, std::move(envelope), Current_->Size, &Current_->Deferred);
     }
 
     std::span<char> Acquire(size_t size) override {
@@ -224,15 +179,6 @@ public:
     }
 
 private:
-    // A payload that the I/O side writes into its frame, at Offset of the segment
-    struct TDeferredPayload {
-        size_t Offset = 0;
-        uint32_t Size = 0;
-        // Taken in Send: the I/O side does not read the factory
-        TMessagesFactory::TPayloadWrite Write = nullptr;
-        TBlob Blob;
-    };
-
     // Frames committed between two Drain calls. The buffer keeps its memory while the
     // segment goes around: producer, Queue_, I/O side, Returned_, Spare_, producer.
     struct TSegment {
@@ -299,14 +245,6 @@ private:
         }
     }
 
-    // I/O side. The objects die here: a recycled segment must not bring them back.
-    void WritePayloads(TSegment& segment) noexcept {
-        for (const auto& payload : segment.Deferred) {
-            payload.Write(payload.Blob, std::span<char>(segment.Data.Data() + payload.Offset, payload.Size));
-        }
-        segment.Deferred.clear();
-    }
-
     // I/O side. A failed wait is logged and tried again after the back-off: the node
     // then looks for work once a second instead of never.
     TFuture<void> WaitForWork() {
@@ -337,7 +275,8 @@ private:
             Writing_ = std::move(*segment);
             // Counted before the write: a failed write drops the rest of the segment, as in TNode
             SentBytes_ += Writing_->Size;
-            WritePayloads(*Writing_);
+            // The objects die here: a recycled segment must not bring them back
+            WritePayloads(Writing_->Data.Data(), Writing_->Deferred);
             try {
                 co_await TByteWriter(Socket_).Write(Writing_->Data.Data(), Writing_->Size);
             } catch (const std::exception& ex) {
@@ -366,28 +305,8 @@ private:
         {
         }
         const uint64_t offset = (state & AlignedBit) ? SentBytes_ - (state >> 1) : 0;
-        std::cout << "Connecting to " << HostPort_.ToString() << "\n";
-        while (!Connected_) {
-            try {
-                TAddress addr = co_await HostPort_.Resolve(Resolver_);
-                Socket_ = SocketFactory_(addr);
-                // Small messages (acks) must not wait for Nagle and delayed ACK.
-                Socket_.SetNoDelay();
-                co_await Socket_.Connect(addr);
-                char filler[MaxFillerSize];
-                if (const size_t size = WriteFiller(filler, offset)) {
-                    co_await TByteWriter(Socket_).Write(filler, size);
-                }
-                Connected_ = true;
-                std::cout << "Connected to " << HostPort_.ToString() << "\n";
-            } catch (const std::exception& ex) {
-                std::cerr << "Error connecting to " << HostPort_.ToString() << ": " << ex.what() << "\n";
-                Connected_ = false;
-            }
-            if (!Connected_) {
-                co_await Poller_.Sleep(std::chrono::milliseconds(1000));
-            }
-        }
+        co_await ConnectNode(Poller_, Resolver_, SocketFactory_, HostPort_, Socket_, offset);
+        Connected_ = true;
     }
 
     TPoller& Poller_;
