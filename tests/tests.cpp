@@ -113,6 +113,16 @@ void test_listen() {
     socket.Listen();
 }
 
+// A socket moved to another poller (as threaded_echo does with accepted sockets) closes there
+template<typename TPoller>
+void test_reassign_moves_the_socket() {
+    TLoop<TPoller> first;
+    TLoop<TPoller> second;
+    typename TPoller::TSocket socket(first.Poller(), AF_INET);
+    socket.Reassign(&second.Poller());
+    ASSERT_EQ(socket.Poller(), static_cast<TPollerBase*>(&second.Poller()));
+}
+
 template<typename TPoller>
 void test_accept() {
     int port = GetFreePort();
@@ -4279,6 +4289,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(unit_test, test_self_id);
     ADD_TEST(unit_test, test_resolv_nameservers);
     ADD_TEST(my_unit_poller, test_listen);
+    ADD_TEST(my_unit_poller, test_reassign_moves_the_socket);
     ADD_TEST(my_unit_poller, test_timeout);
     ADD_TEST(my_unit_poller, test_timeout2);
     ADD_TEST(my_unit_poller, test_accept);
