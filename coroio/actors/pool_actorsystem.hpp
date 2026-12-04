@@ -145,9 +145,9 @@ private:
     static constexpr size_t MaxLoops = 64;
     // Messages one run of an actor takes before it goes to the tail of the queue
     static constexpr uint32_t MessagesPerRun = 64;
-    // Runs per pass of a loop; then its poller runs: sockets and timers of the loop. One poll per pass
-    // costs a ping-pong of 2 actors (one message per run) 37 -> 13.4 M msg/s on the Mac (a 12 us kevent),
-    // 1.5% with epoll on the rpi5; a ring of 100 actors x 1024 messages is unchanged.
+    // Runs per pass of a loop; then Yield() gives its poller a turn: sockets and timers of the loop. One
+    // turn per pass costs a ping-pong of 2 actors (one message per run) 37 -> 13.4 M msg/s on the Mac
+    // (a 12 us kevent), 1.5% with epoll on the rpi5; a ring of 100 actors x 1024 messages is unchanged.
     static constexpr uint32_t RunsPerPass = 256;
     // Runs in a row from the LIFO slot before the FIFO queue gets a turn
     static constexpr uint32_t MaxLifoRuns = 3;
@@ -658,9 +658,8 @@ private:
             try {
                 while (true) {
                     if (Pass()) {
-                        // Sockets and timers of this loop run between passes. Not Yield(): resumed by the
-                        // timers, it fires again in the same round of them, and the poller never polls (#244).
-                        co_await Poller->Sleep(TClock::now());
+                        // Sockets and timers of this loop run between passes
+                        co_await Poller->Yield();
                         continue;
                     }
                     System_.IdleMask_.fetch_or(bit, std::memory_order_acq_rel);

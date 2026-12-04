@@ -115,10 +115,10 @@ private:
             }
             Queued_.fetch_sub(batch->Bytes, std::memory_order_relaxed);
             delivered += batch->Bytes;
-            // Not Yield(): resumed from a timer, it is resumed again in the same pass (issue 244)
             if (delivered >= MaxBytesBeforeYield) {
                 delivered = 0;
-                co_await System_.Sleep(std::chrono::nanoseconds(1));
+                // The poller's Yield(): it lets the loop poll before this goes on
+                co_await System_.Sleep(TTime{});
             }
         }
     }
@@ -322,11 +322,11 @@ private:
                 }
 
                 // A read that does not block does not suspend: without this a busy peer
-                // would keep the loop from the other connections. Not Yield(), see TThreadedNode.
+                // would keep the loop from the other connections.
                 bytesRead += size;
                 if (bytesRead >= MaxBytesBeforeYield) {
                     bytesRead = 0;
-                    co_await Poller_.Sleep(std::chrono::nanoseconds(1));
+                    co_await Poller_.Yield();
                 }
             }
         } catch (const std::exception& e) {

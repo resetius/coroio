@@ -180,17 +180,17 @@ private:
         Loop_.Stop();
     }
 
-    // Tasks and handles run between two turns of the poller. A coroutine that posts itself would
-    // keep an unbounded pass going, away from the sockets, the timers and Stop().
+    // Tasks and handles run between two turns of the poller, given by Yield(). A coroutine that posts
+    // itself would keep an unbounded pass going, away from the sockets, the timers and Stop(); with a
+    // turn per 256 posts it makes 17-18 M posts/s on the Mac, where a turn is a 12 us kevent.
     static constexpr size_t WorkPerPass = 256;
 
     TFuture<void> WaitTask() {
         while (true) {
             co_await TaskNotifier_.Wait();
             while (RunPass()) {
-                // Not Wait(): it reads a pending signal at once. Not Yield() either: resumed by the
-                // timers, it fires again in the same round of them, and the poller never polls.
-                co_await Loop_.Poller().Sleep(TClock::now());
+                // Not Wait(): it reads a pending signal at once, without a turn of the poller
+                co_await Loop_.Poller().Yield();
             }
         }
     }

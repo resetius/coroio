@@ -281,9 +281,10 @@ public:
     /**
      * @brief Suspends the coroutine until the next event-loop iteration.
      *
-     * Equivalent to `Sleep(TTime{})`, which fires immediately on the next
-     * `ProcessTimers()` call. Use when you want to give other coroutines a
-     * chance to run before continuing.
+     * Equivalent to `Sleep(TTime{})`, which fires on the next `ProcessTimers()` call, that is
+     * after the poller has polled once more, without blocking: a timer added while the timers
+     * run waits for the next round. Use it to let the sockets, the timers and the other
+     * coroutines of the loop run before continuing.
      *
      * @return An awaitable that resumes on the next loop tick.
      */
@@ -449,16 +450,26 @@ protected:
     /**
      * @brief Processes scheduled timers.
      *
-     * Resumes waiting coroutines for timers that have expired. The method tracks whether a timer was
-     * fired by comparing its ID to LastFiredTimer_.
+     * Resumes waiting coroutines for timers that have expired. A timer added during the call waits
+     * for the next call even if it is due: a coroutine that yields in a loop would keep the poller
+     * from polling otherwise (issue #244). The method tracks whether a timer was fired by comparing
+     * its ID to LastFiredTimer_.
      */
     void ProcessTimers() {
         auto now = TClock::now();
+        const unsigned firstNew = TimerId_;
         bool first = true;
         unsigned prevId = 0;
 
         while (!Timers_.empty()&&Timers_.top().Deadline <= now) {
             TTimer timer = Timers_.top(); Timers_.pop();
+
+            // Added in this round, wrap-safe. Not a stop at the first one: a Yield() timer sorts
+            // first and would keep the due timers below it waiting. Its removal marker goes with it.
+            if (timer.Id - firstNew < TimerId_ - firstNew) {
+                NewTimers_.push_back(timer);
+                continue;
+            }
 
             if ((first || prevId != timer.Id) && timer.Handle) { // skip removed timers
                 LastFiredTimer_ = timer.Id;
@@ -469,6 +480,10 @@ protected:
             prevId = timer.Id;
         }
 
+        for (const auto& timer : NewTimers_) {
+            Timers_.push(timer);
+        }
+        NewTimers_.clear();
         LastTimersProcessTime_ = now;
     }
 
@@ -478,6 +493,7 @@ protected:
     std::vector<TEvent> ReadyEvents_; ///< Events ready to wake up their coroutines.
     unsigned TimerId_ = 0; ///< Counter for generating unique timer IDs.
     std::priority_queue<TTimer> Timers_; ///< Priority queue for scheduled timers.
+    std::vector<TTimer> NewTimers_; ///< Due timers added during ProcessTimers(), put back at its end.
     TTime LastTimersProcessTime_; ///< Last time timers were processed.
     unsigned LastFiredTimer_ = (unsigned)(-1); ///< ID of the last fired timer.
     std::chrono::milliseconds MaxDuration_ = std::chrono::milliseconds(100); ///< Maximum poll duration.

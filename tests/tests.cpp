@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <limits>
 #include <atomic>
 #include <barrier>
 #include <thread>
@@ -613,6 +614,119 @@ void test_timeout2() {
     ASSERT_TRUE(val1 == 1);
     ASSERT_TRUE(val2 == 2);
     ASSERT_TRUE(val == 2);
+}
+
+// A coroutine that yields again from the timers waits for the next poll, and that poll does not block
+template<typename TPoller>
+void test_yield_again_waits_for_next_poll() {
+    TLoop<TPoller> loop;
+    loop.Poller().SetMaxDuration(std::chrono::seconds(10));
+    int resumed = 0;
+    auto task = [](TPoller& poller, int& resumed) -> TFuture<void> {
+        co_await poller.Yield();
+        ++resumed;
+        co_await poller.Yield();
+        ++resumed;
+    }(loop.Poller(), resumed);
+    auto start = TClock::now();
+    loop.Step();
+    ASSERT_LT(TClock::now() - start, std::chrono::seconds(1));
+    ASSERT_EQ(resumed, 1);
+    start = TClock::now();
+    loop.Step();
+    ASSERT_LT(TClock::now() - start, std::chrono::seconds(1));
+    ASSERT_EQ(resumed, 2);
+    ASSERT_TRUE(task.done());
+}
+
+// A coroutine destroyed while it waits in Yield() is not resumed, also when another coroutine of the
+// same round destroys it (ASan sees a resume of its frame)
+template<typename TPoller>
+void test_yield_destroyed_while_waiting() {
+    TLoop<TPoller> loop;
+    int resumed = 0;
+    auto yieldOnce = [](TPoller& poller, int& resumed) -> TFuture<void> {
+        co_await poller.Yield();
+        ++resumed;
+    };
+    std::optional<TFuture<void>> early{yieldOnce(loop.Poller(), resumed)};
+    auto kept = yieldOnce(loop.Poller(), resumed);
+    std::optional<TFuture<void>> victim;
+    auto killer = [](TPoller& poller, std::optional<TFuture<void>>& victim) -> TFuture<void> {
+        co_await poller.Yield();
+        victim.reset();
+    }(loop.Poller(), victim);
+    victim.emplace(yieldOnce(loop.Poller(), resumed));
+    early.reset();
+    loop.Step();
+    ASSERT_TRUE(kept.done());
+    ASSERT_TRUE(killer.done());
+    ASSERT_FALSE(victim.has_value());
+    ASSERT_EQ(resumed, 1);
+    loop.Poller().SetMaxDuration(std::chrono::milliseconds(1));
+    loop.Step();
+    ASSERT_EQ(resumed, 1);
+}
+
+// A coroutine that yields again from the timers waits for the next poll; destroyed in the same round
+// of timers, after its new timer was set aside, it is not resumed (ASan sees a resume of its frame)
+template<typename TPoller>
+void test_yield_destroyed_after_second_yield() {
+    TLoop<TPoller> loop;
+    int resumed = 0;
+    std::optional<TFuture<void>> victim;
+    victim.emplace([](TPoller& poller, int& resumed) -> TFuture<void> {
+        co_await poller.Yield();
+        ++resumed;
+        co_await poller.Yield();
+        ++resumed;
+    }(loop.Poller(), resumed));
+    // A due deadline later than Yield()'s: fires after the victim has yielded again
+    auto killer = [](TPoller& poller, std::optional<TFuture<void>>& victim) -> TFuture<void> {
+        co_await poller.Sleep(TClock::now());
+        victim.reset();
+    }(loop.Poller(), victim);
+    loop.Step();
+    ASSERT_EQ(resumed, 1);
+    ASSERT_TRUE(killer.done());
+    loop.Poller().SetMaxDuration(std::chrono::milliseconds(1));
+    loop.Step();
+    loop.Step();
+    ASSERT_EQ(resumed, 1);
+    ASSERT_EQ(loop.Poller().TimersSize(), 0u);
+}
+
+template<typename TPoller>
+struct TTimerIdsNearWrap : TPoller {
+    TTimerIdsNearWrap() {
+        this->TimerId_ = std::numeric_limits<unsigned>::max() - 1;
+    }
+};
+
+// The timer ids wrap while a coroutine yields: a timer from before the wrap still fires. A check of
+// "added in this round" that is not wrap-safe would set it aside for good.
+template<typename TPoller>
+void test_yield_across_timer_id_wrap() {
+    TLoop<TTimerIdsNearWrap<TPoller>> loop;
+    bool fired = false;
+    auto timer = [](TPollerBase& poller, bool& fired) -> TFuture<void> {
+        co_await poller.Sleep(std::chrono::milliseconds(5)); // id UINT_MAX - 1
+        fired = true;
+    }(loop.Poller(), fired);
+    uint64_t yields = 0;
+    auto yielder = [](TPollerBase& poller, const bool& fired, uint64_t& yields) -> TFuture<void> {
+        while (!fired && yields < 1000000) { // ids UINT_MAX, 0, 1, ...
+            co_await poller.Yield();
+            ++yields;
+        }
+    }(loop.Poller(), fired, yields);
+    const auto deadline = TClock::now() + std::chrono::seconds(5);
+    while (!fired && TClock::now() < deadline) {
+        loop.Step();
+    }
+    ASSERT_TRUE(fired);
+    loop.Step();
+    ASSERT_TRUE(yielder.done());
 }
 
 template<typename TPoller>
@@ -3532,6 +3646,41 @@ void test_rebind_after_close_and_yield() {
     ASSERT_NO_FATAL_FAILURE(StepUntilDone(loop, task));
 }
 
+// A coroutine that keeps yielding leaves the loop to a descriptor read and a timer
+template<typename TPoller>
+void test_yield_does_not_starve() {
+    TLoop<TPoller> loop;
+    TNotifier notifier(loop.Poller());
+    uint64_t yields = 0;
+    bool stop = false;
+    // Bounded: if it starved the loop, it would end first, and the check below would see it
+    auto yielder = [](TPoller& poller, const bool& stop, uint64_t& yields) -> TFuture<void> {
+        while (!stop && yields < 1000000) {
+            co_await poller.Yield();
+            ++yields;
+        }
+    }(loop.Poller(), stop, yields);
+    auto read = notifier.Wait();
+    bool fired = false;
+    auto timer = [](TPoller& poller, bool& fired) -> TFuture<void> {
+        co_await poller.Sleep(std::chrono::milliseconds(5));
+        fired = true;
+    }(loop.Poller(), fired);
+    notifier.Notify();
+    const auto deadline = TClock::now() + std::chrono::seconds(5);
+    while (!(read.done() && fired) && TClock::now() < deadline) {
+        loop.Step();
+    }
+    ASSERT_TRUE(read.done());
+    read.await_resume();
+    ASSERT_TRUE(fired);
+    ASSERT_FALSE(yielder.done());
+    ASSERT_GT(yields, 0u);
+    stop = true;
+    loop.Step();
+    ASSERT_TRUE(yielder.done());
+}
+
 #ifdef __linux__
 // A close applied before Poll() throws is not applied again once its number is reused.
 void test_epoll_close_applied_once_after_throw() {
@@ -4221,6 +4370,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(my_unit_poller, test_notifier_closes_descriptors);
     ADD_TEST(my_unit_poller, test_notifier_destroy_before_poll);
     ADD_TEST(my_unit_poller, test_rebind_after_close_and_yield);
+    ADD_TEST(my_unit_poller, test_yield_does_not_starve);
     ADD_TEST(my_unit_test2, test_destroyed_waiter_not_resumed, TSelect, TPoll);
     ADD_TEST(my_unit_test2, test_reused_descriptor_wakes_new_waiter, TSelect, TPoll);
     ADD_TEST(my_unit_test2, test_close_unregisters_shared_file, TSelect, TPoll);
@@ -4281,6 +4431,10 @@ int main(int argc, char* argv[]) {
     ADD_TEST(my_unit_poller, test_listen);
     ADD_TEST(my_unit_poller, test_timeout);
     ADD_TEST(my_unit_poller, test_timeout2);
+    ADD_TEST(my_unit_poller, test_yield_again_waits_for_next_poll);
+    ADD_TEST(my_unit_poller, test_yield_destroyed_while_waiting);
+    ADD_TEST(my_unit_poller, test_yield_destroyed_after_second_yield);
+    ADD_TEST(my_unit_poller, test_yield_across_timer_id_wrap);
     ADD_TEST(my_unit_poller, test_accept);
 #ifndef _WIN32
     ADD_TEST(my_unit_poller, test_accept_after_spurious_readiness);

@@ -114,7 +114,7 @@ TVoidTask Client(TPoller& poller, TAddress address, uint64_t& requests) {
             // repeatedly complete synchronously.
             if (++budget == 256) {
                 budget = 0;
-                co_await poller.Sleep(1ns);
+                co_await poller.Yield();
             }
         }
     } catch (const std::exception& e) {
