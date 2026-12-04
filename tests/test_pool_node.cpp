@@ -38,24 +38,6 @@ struct TPoolSetup {
     TLockedFrames<TPoolNode<TPoller>> Out;
 };
 
-// Moves the awaiting coroutine to loop `Index` of `Pool`
-template<typename TPoller>
-struct TToLoop {
-    bool await_ready() const noexcept {
-        return false;
-    }
-
-    void await_suspend(std::coroutine_handle<> handle) const {
-        Pool.Post(Index, handle);
-    }
-
-    void await_resume() const noexcept {
-    }
-
-    TLoopPool<TPoller>& Pool;
-    size_t Index;
-};
-
 } // namespace
 
 // TPoolNode writes the bytes TNode writes for the same calls.
@@ -201,7 +183,6 @@ void test_pool_node_drains_from_home_loop_and_threads() {
 
     std::atomic<bool> homeDone = false;
     auto home = [](TSetup& setup, uint32_t producer, uint32_t count, std::atomic<bool>& done) -> TFuture<void, TLazyDetachedPolicy> {
-        co_await TToLoop<TPoller>{setup.Pool, 1};
         TAllocator alloc;
         std::mt19937 rng(100 + producer);
         for (uint32_t seq = 0; seq < count; ++seq) {
@@ -215,7 +196,7 @@ void test_pool_node_drains_from_home_loop_and_threads() {
         setup.Node.Drain();
         done = true;
     };
-    setup.Pool.Submit(home(setup, threads, perProducer, homeDone));
+    setup.Pool.Submit(1, home(setup, threads, perProducer, homeDone));
     std::vector<std::thread> producers;
     for (uint32_t p = 0; p < threads; ++p) {
         producers.emplace_back([&node, p, perProducer] {
