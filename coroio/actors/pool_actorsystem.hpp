@@ -647,8 +647,6 @@ private:
             }
             const bool inPass = RunsHere();
             if (inPass || System_.Pool_.OnThisThread(Index_)) {
-                // A writer that threw may still hold the lock of this very node
-                Stream_.Release();
                 node->Send(std::move(envelope));
                 MarkDirty(nodeId, inPass);
             } else {
@@ -664,7 +662,7 @@ private:
                 System_.Log("Cannot send message to actor on different node: " + recipient.ToString());
                 return nullptr;
             }
-            // The next pass flushes the node and releases a lock that a throwing writer left
+            // The next pass flushes the node
             const bool inPass = RunsHere();
             if (!inPass && !System_.Pool_.OnThisThread(Index_)) {
                 Unsupported("a typed send to another node through a handler's context on another thread");
@@ -672,6 +670,12 @@ private:
             MarkDirty(recipient.NodeId(), inPass);
             Stream_.Begin(*node);
             return &Stream_;
+        }
+
+        // Not later: a handler outside a pass may suspend after the throw, and the writer of the node
+        // on this loop would wait for the lock for ever
+        void AbandonRemoteStream() override {
+            Stream_.Release();
         }
 
         void DropLocalMessage(TActorId recipient) override {
@@ -692,7 +696,6 @@ private:
 
         // This loop only, at the end of a pass: the writers of the nodes on this loop write at once
         void DrainNodes() {
-            Stream_.Release();
             for (TNodeId id : DirtyNodes_) {
                 Dirty_[id] = 0;
                 System_.Nodes_[id]->Drain();

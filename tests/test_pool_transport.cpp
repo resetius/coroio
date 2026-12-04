@@ -3,6 +3,8 @@
 
 #include "inbound_testlib.h"
 
+#include <algorithm>
+
 #ifndef _WIN32
 
 // Fails to size the payload "BAD", so its typed send throws after the frame was begun
@@ -85,11 +87,12 @@ struct TServeSetup {
     TAddress Address;
 };
 
-// A pool actor system of node `id` with the node of its peer on loop 1 % Loops, which writes to `peerPort`
+// A pool actor system of node `id` with the node of its peer on loop 1 % loops, which writes to `peerPort`
 template<typename TPoller>
 struct TPeerSystem {
-    TPeerSystem(TNodeId id, TNodeId peer, int port, int peerPort, TMessagesFactory& factory)
-        : Pool(Loops)
+    TPeerSystem(TNodeId id, TNodeId peer, int port, int peerPort, TMessagesFactory& factory, size_t loops = Loops)
+        : Home(1 % loops)
+        , Pool(loops)
         , Resolver(TAddress{"127.0.0.1", 53}, Pool.Poller(Home))
         , System(Pool, id)
     {
@@ -109,7 +112,7 @@ struct TPeerSystem {
         Pool.Join();
     }
 
-    static constexpr size_t Home = 1 % Loops;
+    const size_t Home;
     TLoopPool<TPoller> Pool;
     TResolver Resolver;
     TPoolActorSystem<TPoller> System;
@@ -525,6 +528,77 @@ void test_pool_transport_send_after_suspend() {
     }
 }
 
+// On TGo sends `Frames` large frames to `peer`, which keep the writer of the node busy
+class TFlooder : public IActor {
+public:
+    explicit TFlooder(TActorId peer)
+        : Peer(peer)
+    { }
+
+    void Receive(TMessageId, TBlob, TActorContext::TPtr ctx) override {
+        for (int i = 0; i < Frames; ++i) {
+            ctx->Send<TFragile>(Peer, TFragile{std::string(64 * 1024, 'f')});
+        }
+    }
+
+    static constexpr int Frames = 64;
+    TActorId Peer;
+};
+
+// After a Sleep, so outside a pass, its typed send throws while it is framed: on TGo out of the
+// handler, on TNext caught and followed by another Sleep and a good send
+class TThrowAfterSleep : public ICoroActor {
+public:
+    explicit TThrowAfterSleep(TActorId peer)
+        : Peer(peer)
+    { }
+
+    TFuture<void> CoReceive(TMessageId messageId, TBlob, TActorContext::TPtr ctx) override {
+        co_await ctx->Sleep(std::chrono::milliseconds(1));
+        if (messageId == TGo::MessageId) {
+            ctx->Send<TFragile>(Peer, TFragile{"BAD"});
+        }
+        try {
+            ctx->Send<TFragile>(Peer, TFragile{"BAD"});
+        } catch (const std::runtime_error&) {
+        }
+        co_await ctx->Sleep(std::chrono::milliseconds(1));
+        ctx->Send<TFragile>(Peer, TFragile{"good"});
+    }
+
+    TActorId Peer;
+};
+
+// The handler and the writer of the node share the only loop: a send that throws outside a pass
+// must not leave the lock of the node to the writer, which would spin on it for ever
+template<typename TPoller>
+void test_pool_transport_throw_outside_a_pass_releases_the_node() {
+    constexpr int rounds = 5;
+    TMessagesFactory factory;
+    factory.RegisterSerializer<TFragile>();
+    const int ports[] = {GetFreePort(), GetFreePort()};
+    TPeerSystem<TPoller> first(1, 2, ports[0], ports[1], factory, 1);
+    TPeerSystem<TPoller> second(2, 1, ports[1], ports[0], factory);
+    std::vector<std::string> texts;
+    std::atomic<size_t> count = 0;
+    const auto peer = second.System.RegisterWellKnown(1, std::make_unique<TTexts>(texts, count));
+    const auto flooder = first.System.Register(std::make_unique<TFlooder>(peer));
+    const auto thrower = first.System.Register(std::make_unique<TThrowAfterSleep>(peer));
+    first.Pool.Start();
+    second.Pool.Start();
+    for (int round = 0; round < rounds; ++round) {
+        first.System.template Send<TGo>(flooder, flooder);
+        first.System.template Send<TGo>(thrower, thrower);
+        first.System.template Send<TNext>(thrower, thrower, TNext{0});
+    }
+    const size_t expected = size_t(rounds) * (TFlooder::Frames + 1);
+    const bool complete = WaitUntil([&] { return count.load() == expected; }, std::chrono::seconds(20));
+    first.Stop();
+    second.Stop();
+    ASSERT_TRUE(complete) << count.load() << " of " << expected;
+    ASSERT_EQ(std::count(texts.begin(), texts.end(), "good"), rounds);
+}
+
 // A coroutine handler asks an actor of another node and gets its reply back over the network
 class TRemoteAsker : public ICoroActor {
 public:
@@ -656,6 +730,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(my_unit_poller, test_pool_transport_deferred_actor_systems);
     ADD_TEST(my_unit_poller, test_pool_transport_writer_that_throws_releases_the_node);
     ADD_TEST(my_unit_poller, test_pool_transport_send_after_suspend);
+    ADD_TEST(my_unit_poller, test_pool_transport_throw_outside_a_pass_releases_the_node);
     ADD_TEST(my_unit_poller, test_pool_transport_ask_over_the_network);
     ADD_TEST(my_unit_poller, test_pool_transport_drops_sends_to_unknown_nodes);
     ADD_TEST(my_unit_poller, test_pool_transport_stop_under_load);
