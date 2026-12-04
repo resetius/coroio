@@ -2,7 +2,6 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
-#include <thread>
 #include <vector>
 #include <set>
 #include <coroio/all.hpp>
@@ -238,40 +237,6 @@ IActor::TPtr MakePingActor(TMessagesFactory& factory, bool deferred, bool isFirs
     return std::make_unique<TPingActor<Size>>(isFirstNode, messages, nextNodeId, nodeIds);
 }
 
-#ifndef _WIN32
-// --threads: the same actors on a TPoolActorSystem, see ping_actors_pool.h; the first pings come from this thread
-template<typename TPoller>
-int RunOnPool(int threads, TNodeId myNodeId, const std::vector<std::tuple<int, THostPort>>& nodes, int port, TMessagesFactory& factory,
-    int messageSize, bool deferred, int messages, int inflight, int delay, TNodeId nextNodeId, const std::vector<TNodeId>& nodeIds)
-{
-    auto pool = MakePoolActors<TPoller>(threads, myNodeId, nodes, port, factory);
-    const bool isFirstNode = myNodeId == nodeIds.front();
-    TActorId pingActorId;
-    const bool known = WithMessageSize(messageSize, [&]<size_t Size>() {
-        pingActorId = pool->Register(MakePingActor<Size>(factory, deferred, isFirstNode, messages, nextNodeId, nodeIds));
-    });
-    if (!known) {
-        std::cerr << "Unsupported message size: " << messageSize << "\n";
-        return -1;
-    }
-    pool->Start();
-    if (isFirstNode) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-        const TActorId from{0, 0, 0};
-        const TActorId to{myNodeId, pingActorId.ActorId(), pingActorId.Cookie()};
-        std::cerr << "Sending first ping from: " << from.ToString() << " to: " << to.ToString() << "\n";
-        // The actors do not read the payload of a ping
-        for (int i = 0; i < inflight; ++i) {
-            pool->Send(from, to, TPingMessage<0>::MessageId, TBlob{});
-        }
-    }
-    while (pool->ActorsSize() > 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return pool->Stop() ? 0 : 1;
-}
-#endif
-
 template<typename TPoller>
 int templatedMain(int argc, char** argv) {
     TInitializer init;
@@ -435,7 +400,17 @@ int templatedMain(int argc, char** argv) {
     TNodeId nextNodeId = nodeIds[nextIdx];
 #ifndef _WIN32
     if (threads > 0) {
-        return RunOnPool<TPoller>(threads, myNodeId, nodes, port, factory, messageSize, deferred, messages, inflight, delay, nextNodeId, nodeIds);
+        // The same actors on a TPoolActorSystem, see ping_actors_pool.h
+        const bool isFirstNode = myNodeId == nodeIds.front();
+        IActor::TPtr actor;
+        if (!WithMessageSize(messageSize, [&]<size_t Size>() {
+            actor = MakePingActor<Size>(factory, deferred, isFirstNode, messages, nextNodeId, nodeIds);
+        })) {
+            std::cerr << "Unsupported message size: " << messageSize << "\n";
+            return -1;
+        }
+        return RunPingPool<TPoller>(threads, myNodeId, nodes, port, factory, std::move(actor),
+            TPingMessage<0>::MessageId, isFirstNode ? inflight : 0, delay);
     }
 #endif
 
