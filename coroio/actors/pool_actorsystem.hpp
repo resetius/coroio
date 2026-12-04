@@ -182,10 +182,15 @@ public:
      * @brief Adds the node of peer `id`: messages to its actors go through `node`. Call before `pool.Start()`.
      *
      * `node` belongs to the pool of this system and writes on its home loop.
+     * @throws std::invalid_argument if `id` is the id of this system or of a node already added: a node
+     *         that `Serve` or a send has started may have its writer posted to its home loop.
      */
     void AddNode(TNodeId id, std::unique_ptr<TPoolNode<TPoller>> node) {
         if (id == NodeId_) {
             throw std::invalid_argument("TPoolActorSystem: a node cannot have the id of this system");
+        }
+        if (Node(id)) {
+            throw std::invalid_argument("TPoolActorSystem: node " + std::to_string(id) + " is already added");
         }
         if (Nodes_.size() <= id) {
             Nodes_.resize(id + 1);

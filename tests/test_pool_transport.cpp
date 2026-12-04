@@ -599,6 +599,18 @@ void test_pool_transport_throw_outside_a_pass_releases_the_node() {
     ASSERT_EQ(std::count(texts.begin(), texts.end(), "good"), rounds);
 }
 
+// A second node under the id of one already added is refused: the first one's writer may be posted
+template<typename TPoller>
+void test_pool_transport_rejects_a_node_added_twice() {
+    TMessagesFactory factory;
+    TPeerSystem<TPoller> system(1, 2, GetFreePort(), GetFreePort(), factory);
+    auto& poller = system.Pool.Poller(system.Home);
+    auto node = std::make_unique<TPoolNode<TPoller>>(system.Pool, system.Home, factory, system.Resolver,
+        [&poller](const TAddress& addr) { return typename TPoller::TSocket(poller, addr.Domain()); },
+        THostPort("127.0.0.1", GetFreePort()));
+    ASSERT_THROW(system.System.AddNode(2, std::move(node)), std::invalid_argument);
+}
+
 // A typed send to another node through Home() from a thread other than loop 0's aborts with a message
 void test_pool_transport_home_send_to_another_node_off_loop_0_aborts() {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
@@ -746,6 +758,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(my_unit_poller, test_pool_transport_send_after_suspend);
     ADD_TEST(my_unit_poller, test_pool_transport_throw_outside_a_pass_releases_the_node);
     ADD_TEST(unit_test, test_pool_transport_home_send_to_another_node_off_loop_0_aborts);
+    my_unit_test(test_pool_transport_rejects_a_node_added_twice, TDefaultPoller);
     ADD_TEST(my_unit_poller, test_pool_transport_ask_over_the_network);
     ADD_TEST(my_unit_poller, test_pool_transport_drops_sends_to_unknown_nodes);
     ADD_TEST(my_unit_poller, test_pool_transport_stop_under_load);
