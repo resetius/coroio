@@ -165,14 +165,12 @@ public:
         if constexpr (!is_local_message_v<T>) {
             if (recipient.NodeId() != NodeId_) {
                 // Not through RemoteStream: from outside the loops the stream releases the lock if the writer throws
-                if (auto* node = Node(recipient.NodeId())) {
+                if (auto* node = NodeOf(recipient)) {
                     {
                         typename TPoolNode<TPoller>::TFrames frames(*node);
                         SerializeFarInplace<T>(frames, sender, recipient, std::forward<Args>(args)...);
                     }
                     node->Drain();
-                } else {
-                    Log("Cannot send message to actor on different node: " + recipient.ToString());
                 }
                 return;
             }
@@ -452,6 +450,20 @@ private:
         return id < Nodes_.size() ? Nodes_[id].get() : nullptr;
     }
 
+    // The node of `recipient`, or nullptr with a log line, as TActorSystem does
+    TPoolNode<TPoller>* NodeOf(TActorId recipient) const {
+        auto* node = Node(recipient.NodeId());
+        if (!node) [[unlikely]] {
+            LogNoNode(recipient);
+        }
+        return node;
+    }
+
+    // Out of line: the string would cost every remote send a larger stack frame
+    [[gnu::noinline]] void LogNoNode(TActorId recipient) const {
+        Log("Cannot send message to actor on different node: " + recipient.ToString());
+    }
+
     void Log(const std::string& message) const {
         if (Logger_) {
             Logger_(message);
@@ -644,9 +656,8 @@ private:
         // Frames a blob for another node. A handler leaves the flush to the end of the pass.
         void SendRemote(TEnvelope&& envelope) {
             const TNodeId nodeId = envelope.Recipient.NodeId();
-            auto* node = System_.Node(nodeId);
+            auto* node = System_.NodeOf(envelope.Recipient);
             if (!node) {
-                System_.Log("Cannot send message to actor on different node: " + envelope.Recipient.ToString());
                 return;
             }
             const bool inPass = RunsHere();
@@ -661,9 +672,8 @@ private:
 
         // Stream_ holds the lock of the node for the frame, and its Commit releases it
         IOutputStream* RemoteStream(TActorId recipient) override {
-            auto* node = System_.Node(recipient.NodeId());
+            auto* node = System_.NodeOf(recipient);
             if (!node) {
-                System_.Log("Cannot send message to actor on different node: " + recipient.ToString());
                 return nullptr;
             }
             // The next pass flushes the node
@@ -708,16 +718,6 @@ private:
             DirtyNodes_.clear();
         }
 
-        struct TConnection {
-            explicit TConnection(TSocket socket)
-                : Socket(std::move(socket))
-            { }
-
-            TSocket Socket;
-            // Declared after Socket, so it is destroyed first
-            TFuture<void> Reader;
-        };
-
         // What a connection of this loop hands its envelopes to, see ReadInbound
         struct TInbound {
             // Never, as in TActorSystem::Serve and io2: actors may keep zero-copy blobs as long as they like,
@@ -755,16 +755,8 @@ private:
             uint64_t Wake = 0;
         };
 
-        // This loop: forgets the connections that have finished and reads `socket`
-        void Adopt(TSocket socket) {
-            std::erase_if(Connections_, [](const auto& connection) {
-                return connection->Reader.done();
-            });
-            auto& connection = *Connections_.emplace_back(std::make_unique<TConnection>(std::move(socket)));
-            connection.Reader = Read(connection.Socket);
-        }
-
-        TFuture<void> Read(TSocket& socket) {
+        // The frame owns the socket: it outlives the frame of ReadInbound, which is destroyed first
+        TFuture<void> Read(TSocket socket) {
             TInbound inbound{*this};
             co_await ReadInbound<TZeroCopyEnvelopeReaderV2>(socket, *Poller, NodeId_, System_.Factory_, System_.Logger_, inbound);
         }
@@ -993,7 +985,8 @@ private:
         typename TPoolNode<TPoller>::TFrames Stream_;
         std::vector<uint8_t> Dirty_;
         std::vector<TNodeId> DirtyNodes_;
-        std::vector<std::unique_ptr<TConnection>> Connections_;
+        // The readers of the connections of this loop
+        std::vector<TFuture<void>> Connections_;
         // Last: it starts in the constructor and is destroyed first
         TFuture<void> Worker_;
 
@@ -1019,9 +1012,12 @@ private:
         }
     }
 
-    // Reads an accepted socket on `loop`, whose poller it already has
+    // Reads an accepted socket on `loop`, whose poller it already has, and forgets the finished readers there
     static TFuture<void, TLazyDetachedPolicy> Adopt(TLoopRuntime& loop, TSocket socket) {
-        loop.Adopt(std::move(socket));
+        std::erase_if(loop.Connections_, [](const auto& reader) {
+            return reader.done();
+        });
+        loop.Connections_.push_back(loop.Read(std::move(socket)));
         co_return;
     }
 
