@@ -814,6 +814,102 @@ void test_pool_suspended_handler_exception() {
     ASSERT_EQ(received.load(), 3);
 }
 
+// Counts what it gets; the count of its first incarnation goes on in the second
+class TWellKnown : public IActor {
+public:
+    explicit TWellKnown(std::atomic<int>& count)
+        : Count(count)
+    { }
+
+    void Receive(TMessageId, TBlob, TActorContext::TPtr) override {
+        Count.fetch_add(1);
+    }
+
+    std::atomic<int>& Count;
+};
+
+// A well-known actor has a fixed id with WellKnownCookie; its id is free again after its TPoison
+void test_pool_register_well_known() {
+    std::atomic<int> count = 0;
+    TRunningPool running(2);
+    auto& sys = running.System;
+    const auto id = sys.RegisterWellKnown(5, std::make_unique<TWellKnown>(count));
+    ASSERT_TRUE(id == TActorId(1, 5, WellKnownCookie));
+    ASSERT_THROW(sys.RegisterWellKnown(5, std::make_unique<TWellKnown>(count)), std::invalid_argument);
+    ASSERT_THROW(sys.RegisterWellKnown(0, std::make_unique<TWellKnown>(count)), std::invalid_argument);
+    ASSERT_THROW(sys.RegisterWellKnown(FirstDynamicActorId, std::make_unique<TWellKnown>(count)), std::invalid_argument);
+    // Dynamic ids never take the reserved ones
+    const auto dynamic = sys.Register(std::make_unique<TWellKnown>(count));
+    ASSERT_GE(dynamic.ActorId(), FirstDynamicActorId);
+    running.Pool.Start();
+    sys.Send<TWhat>(TActorId{}, TActorId(1, 5, WellKnownCookie));
+    ASSERT_TRUE(WaitFor([&] { return count.load() == 1; }));
+    sys.Send<TPoison>(TActorId{}, id);
+    ASSERT_TRUE(WaitFor([&] { return sys.ActorsSize() == 1; }));
+    ASSERT_TRUE(sys.RegisterWellKnown(5, std::make_unique<TWellKnown>(count)) == id);
+    sys.Send<TWhat>(TActorId{}, id);
+    ASSERT_TRUE(WaitFor([&] { return count.load() == 2; }));
+}
+
+// Re-registers a well-known id from outside right after each TPoison while another thread keeps
+// sending to it: late mail of the old actor may hold the token, and the registration waits for it
+void test_pool_reregister_well_known_under_mail() {
+    std::atomic<int> count = 0;
+    std::atomic<bool> stop = false;
+    TRunningPool running(2);
+    auto& sys = running.System;
+    const auto id = sys.RegisterWellKnown(5, std::make_unique<TWellKnown>(count));
+    running.Pool.Start();
+    std::thread sender([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            sys.Send<TWhat>(TActorId{}, id);
+        }
+    });
+    bool ok = true;
+    for (int round = 0; ok && round < 2000; ++round) {
+        sys.Send<TPoison>(TActorId{}, id);
+        ok = WaitFor([&] { return sys.ActorsSize() == 0; });
+        if (ok) {
+            ok = sys.RegisterWellKnown(5, std::make_unique<TWellKnown>(count)) == id;
+        }
+    }
+    const int before = count.load();
+    ok = ok && WaitFor([&] { return count.load() > before; });
+    stop = true;
+    sender.join();
+    ASSERT_TRUE(ok);
+}
+
+// Calls `Call` on its message
+class TCall : public IActor {
+public:
+    explicit TCall(std::function<void()> call)
+        : Call(std::move(call))
+    { }
+
+    void Receive(TMessageId, TBlob, TActorContext::TPtr) override {
+        Call();
+    }
+
+    std::function<void()> Call;
+};
+
+// A handler would wait for its own loop to drop late mail of the old actor: it aborts instead
+void test_pool_register_well_known_on_a_loop_aborts() {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH({
+        std::atomic<int> count = 0;
+        TRunningPool running(2);
+        auto& sys = running.System;
+        const auto id = sys.Register(std::make_unique<TCall>([&] {
+            sys.RegisterWellKnown(5, std::make_unique<TWellKnown>(count));
+        }));
+        sys.Send<TWhat>(id, id);
+        running.Pool.Start();
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+    }, "does not support RegisterWellKnown on a thread of the pool");
+}
+
 void test_pool_rejects_bad_size() {
     TPool empty(0);
     ASSERT_THROW(TSystem{empty}, std::invalid_argument);
@@ -863,6 +959,9 @@ int main(int argc, char* argv[]) {
     ADD_TEST(unit_test, test_pool_ask_answered_before_await);
     ADD_TEST(unit_test, test_pool_cancel_races_fire);
     ADD_TEST(unit_test, test_pool_suspended_handler_exception);
+    ADD_TEST(unit_test, test_pool_register_well_known);
+    ADD_TEST(unit_test, test_pool_reregister_well_known_under_mail);
+    ADD_TEST(unit_test, test_pool_register_well_known_on_a_loop_aborts);
     ADD_TEST(unit_test, test_pool_rejects_bad_size);
 #endif
 
