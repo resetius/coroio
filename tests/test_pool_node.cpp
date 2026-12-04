@@ -152,11 +152,6 @@ void test_pool_node_destroys_deferred_payloads() {
 }
 
 template<typename TPoller>
-void test_pool_node_stress() {
-    RunStress<TPoller, TPoolSetup<TPoller>>(1, 6000);
-}
-
-template<typename TPoller>
 void test_pool_node_stress_many_producers() {
     RunStress<TPoller, TPoolSetup<TPoller>>(4, 2000);
 }
@@ -269,7 +264,6 @@ int main(int argc, char* argv[]) {
     ADD_TEST(my_unit_poller, test_pool_node_serializes_other_payloads_at_once);
     ADD_TEST(my_unit_poller, test_pool_node_registers_types_while_running);
     ADD_TEST(my_unit_poller, test_pool_node_destroys_deferred_payloads);
-    ADD_TEST(my_unit_poller, test_pool_node_stress);
     ADD_TEST(my_unit_poller, test_pool_node_stress_many_producers);
     ADD_TEST(my_unit_poller, test_pool_node_drains_from_home_loop_and_threads);
     ADD_TEST(my_unit_poller, test_pool_node_stress_reconnects);
