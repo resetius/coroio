@@ -249,10 +249,10 @@ private:
                 Connected_ = false;
             }
             // A write that does not block does not suspend: without this producers on other loops would
-            // keep this loop from its other coroutines. Not Yield(): a coroutine that the timers resume
-            // fires again in the same round of them, and the poller never polls (#244).
+            // keep this loop from its other coroutines. Yield() lets the poller poll first, also when the
+            // timers resumed the writer: ProcessTimers keeps a timer added in its round for the next (#244).
             if (TClock::now() - lastYield >= MaxTimeBeforeYield) {
-                co_await Poller_.Sleep(std::chrono::nanoseconds(1));
+                co_await Poller_.Yield();
                 lastYield = TClock::now();
             }
         }

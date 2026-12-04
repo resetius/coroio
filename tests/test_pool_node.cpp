@@ -190,7 +190,7 @@ void test_pool_node_drains_from_home_loop_and_threads() {
             if (seq % 16 == 15) {
                 setup.Node.Drain();
                 // The loop runs the writer's write and the posts of the threads in between
-                co_await setup.Pool.Poller(1).Sleep(std::chrono::nanoseconds(1));
+                co_await setup.Pool.Poller(1).Yield();
             }
         }
         setup.Node.Drain();
