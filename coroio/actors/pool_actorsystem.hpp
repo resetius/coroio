@@ -726,19 +726,28 @@ private:
                 return false;
             }
 
+            // The work of the system, not of the connection: what it throws stops the process, as in Work
             void Deliver(TEnvelope&& envelope, size_t) {
-                Loop.Deliver(std::move(envelope), Wake);
+                try {
+                    Loop.Deliver(std::move(envelope), Wake);
+                } catch (...) {
+                    Fail();
+                }
             }
 
             // One wake-up per loop for the envelopes of a read. This loop runs its own share at once: a notify
             // to itself costs a poll round and two syscalls, -60% for a 0 B ping with --threads 1 on the Mac
             // (26k vs 65k msg/s at --inflight 1). A pass that leaves work behind wakes the loop as usual.
             void Flush() {
-                const uint64_t self = uint64_t(1) << Loop.Index_;
-                const uint64_t wake = std::exchange(Wake, 0);
-                Loop.System_.WakeLoops(wake & ~self);
-                if ((wake & self) && Loop.Pass()) {
-                    Loop.System_.WakeLoops(self);
+                try {
+                    const uint64_t self = uint64_t(1) << Loop.Index_;
+                    const uint64_t wake = std::exchange(Wake, 0);
+                    Loop.System_.WakeLoops(wake & ~self);
+                    if ((wake & self) && Loop.Pass()) {
+                        Loop.System_.WakeLoops(self);
+                    }
+                } catch (...) {
+                    Fail();
                 }
             }
 
