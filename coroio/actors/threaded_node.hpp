@@ -347,11 +347,10 @@ private:
             WrittenBytes_ += Writing_->Size;
             Recycle(std::move(Writing_));
             // A write that does not block does not suspend: without this a busy producer
-            // would keep the loop from its other coroutines. Not Yield(): resumed from
-            // a timer, it is resumed again in the same pass, before the poller polls.
+            // would keep the loop from its other coroutines.
             if (WrittenBytes_ >= MaxBytesBeforeYield) {
                 WrittenBytes_ = 0;
-                co_await Poller_.Sleep(std::chrono::nanoseconds(1));
+                co_await Poller_.Yield();
             }
         }
     }

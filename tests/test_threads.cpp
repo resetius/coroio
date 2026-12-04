@@ -490,9 +490,9 @@ TFuture<void> Consume(TPoller& poller, INotifier& notifier, TGrowMailbox<TItem>&
         while (auto item = mailbox.Pop()) {
             fn(*item);
             // Producers may push as fast as this pops: let the loop poll, so that it sees
-            // a stop request. Yield() would be resumed in the same timer pass.
+            // a stop request
             if (++batch % 256 == 0) {
-                co_await poller.Sleep(std::chrono::nanoseconds(1));
+                co_await poller.Yield();
             }
         }
     }
