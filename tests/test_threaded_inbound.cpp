@@ -366,15 +366,7 @@ void test_threaded_inbound_deferred_actor_systems() {
     nodesIo->Start();
     inboundIo->Start();
 
-    struct TAllocator {
-        void* Acquire(size_t size) {
-            return ::operator new(size);
-        }
-
-        void Release(void* ptr) {
-            ::operator delete(ptr);
-        }
-    } alloc;
+    TAllocator alloc;
     for (uint64_t seq = 0; seq < rounds; ++seq) {
         TBulk bulk{.Seq = seq, .Value = std::string(TBulkPonger::BulkSize(seq), static_cast<char>('a' + seq % 26))};
         first.Send(collector, ponger, TBulk::MessageId, SerializeNear<TBulk>(alloc, std::move(bulk)));

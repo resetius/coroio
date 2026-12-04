@@ -155,6 +155,17 @@ constexpr TNodeId OtherNode = 3;
 // The bound of one read of an inbound connection
 constexpr size_t ReadSize = 512 * 1024;
 
+// For the blobs of Near objects that the tests send
+struct TAllocator {
+    void* Acquire(size_t size) {
+        return ::operator new(size);
+    }
+
+    void Release(void* ptr) {
+        ::operator delete(ptr);
+    }
+};
+
 struct TVectorStream {
     std::string Data;
 

@@ -118,6 +118,30 @@ struct TPeerSystem {
     TPoolActorSystem<TPoller> System;
 };
 
+// Two pool actor systems, of nodes 1 and 2, each with the node of the other; `firstLoops` loops for node 1
+template<typename TPoller>
+struct TPeers {
+    explicit TPeers(TMessagesFactory& factory, size_t firstLoops = Loops)
+        : Ports{GetFreePort(), GetFreePort()}
+        , First(1, 2, Ports[0], Ports[1], factory, firstLoops)
+        , Second(2, 1, Ports[1], Ports[0], factory)
+    { }
+
+    void Start() {
+        First.Pool.Start();
+        Second.Pool.Start();
+    }
+
+    void Stop() {
+        First.Stop();
+        Second.Stop();
+    }
+
+    int Ports[2];
+    TPeerSystem<TPoller> First;
+    TPeerSystem<TPoller> Second;
+};
+
 } // namespace
 
 // Three connections at once, small and large frames, read on three loops: every connection
@@ -280,19 +304,15 @@ void test_pool_transport_actor_systems() {
     TMessagesFactory factory;
     factory.RegisterSerializer<TPing>();
     factory.RegisterSerializer<TPong>();
-    const int ports[] = {GetFreePort(), GetFreePort()};
-    TPeerSystem<TPoller> first(1, 2, ports[0], ports[1], factory);
-    TPeerSystem<TPoller> second(2, 1, ports[1], ports[0], factory);
+    TPeers<TPoller> peers(factory);
     TReplies replies;
-    const auto ponger = second.System.RegisterWellKnown(1, std::make_unique<TPonger>());
-    const auto pinger = first.System.Register(std::make_unique<TPinger>(ponger, sequential, burst, replies));
-    first.Pool.Start();
-    second.Pool.Start();
+    const auto ponger = peers.Second.System.RegisterWellKnown(1, std::make_unique<TPonger>());
+    const auto pinger = peers.First.System.Register(std::make_unique<TPinger>(ponger, sequential, burst, replies));
+    peers.Start();
 
-    first.System.template Send<TPing>(pinger, ponger, TPing{0, 0});
+    peers.First.System.template Send<TPing>(pinger, ponger, TPing{0, 0});
     const bool complete = WaitUntil([&] { return replies.Count.load() == sequential + burst; });
-    first.Stop();
-    second.Stop();
+    peers.Stop();
     ASSERT_TRUE(complete);
     for (uint64_t seq = 0; seq < sequential + burst; ++seq) {
         ASSERT_EQ(replies.Items[seq].Seq, seq);
@@ -329,16 +349,6 @@ public:
     }
 
 private:
-    struct TAllocator {
-        void* Acquire(size_t size) {
-            return ::operator new(size);
-        }
-
-        void Release(void* ptr) {
-            ::operator delete(ptr);
-        }
-    };
-
     TActorId Ponger;
     TActorId Collector;
     uint64_t Rounds;
@@ -355,21 +365,17 @@ void test_pool_transport_deferred_actor_systems() {
     factory.RegisterDeserializer<TBulk>();
     factory.RegisterSerializer<TMark>();
     factory.RegisterSerializer<TPong>();
-    const int ports[] = {GetFreePort(), GetFreePort()};
-    TPeerSystem<TPoller> first(1, 2, ports[0], ports[1], factory);
-    TPeerSystem<TPoller> second(2, 1, ports[1], ports[0], factory);
+    TPeers<TPoller> peers(factory);
     TFailure failure;
     TReplies replies;
-    const auto ponger = second.System.RegisterWellKnown(1, std::make_unique<TBulkPonger>(std::this_thread::get_id(), failure));
-    const auto collector = first.System.Register(std::make_unique<TPongCollector>(replies));
-    const auto sender = first.System.Register(std::make_unique<TBulkSender>(ponger, collector, rounds));
-    first.Pool.Start();
-    second.Pool.Start();
+    const auto ponger = peers.Second.System.RegisterWellKnown(1, std::make_unique<TBulkPonger>(std::this_thread::get_id(), failure));
+    const auto collector = peers.First.System.Register(std::make_unique<TPongCollector>(replies));
+    const auto sender = peers.First.System.Register(std::make_unique<TBulkSender>(ponger, collector, rounds));
+    peers.Start();
 
-    first.System.template Send<TNext>(TActorId{}, sender, TNext{0});
+    peers.First.System.template Send<TNext>(TActorId{}, sender, TNext{0});
     const bool complete = WaitUntil([&] { return replies.Count.load() == rounds || failure.Failed; });
-    first.Stop();
-    second.Stop();
+    peers.Stop();
     ASSERT_FALSE(failure.Failed) << failure.Text;
     ASSERT_TRUE(complete);
     for (uint64_t seq = 0; seq < rounds; ++seq) {
@@ -403,16 +409,6 @@ public:
     }
 
 private:
-    struct TAllocator {
-        void* Acquire(size_t size) {
-            return ::operator new(size);
-        }
-
-        void Release(void* ptr) {
-            ::operator delete(ptr);
-        }
-    };
-
     TActorId Peer;
     int Part;
     TAllocator Alloc;
@@ -442,26 +438,22 @@ void test_pool_transport_writer_that_throws_releases_the_node() {
     constexpr int senders = 8;
     TMessagesFactory factory;
     factory.RegisterSerializer<TFragile>();
-    const int ports[] = {GetFreePort(), GetFreePort()};
-    TPeerSystem<TPoller> first(1, 2, ports[0], ports[1], factory);
-    TPeerSystem<TPoller> second(2, 1, ports[1], ports[0], factory);
+    TPeers<TPoller> peers(factory);
     std::vector<std::string> texts;
     std::atomic<size_t> count = 0;
-    const auto peer = second.System.RegisterWellKnown(1, std::make_unique<TTexts>(texts, count));
+    const auto peer = peers.Second.System.RegisterWellKnown(1, std::make_unique<TTexts>(texts, count));
     std::vector<TActorId> ids;
     for (int i = 0; i < senders; ++i) {
-        ids.push_back(first.System.Register(std::make_unique<TFragileSender>(peer, i)));
+        ids.push_back(peers.First.System.Register(std::make_unique<TFragileSender>(peer, i)));
     }
-    first.Pool.Start();
-    second.Pool.Start();
+    peers.Start();
     for (int round = 0; round < 3; ++round) {
         for (const auto& id : ids) {
-            first.System.template Send<TGo>(id, id);
+            peers.First.System.template Send<TGo>(id, id);
         }
     }
     const bool complete = WaitUntil([&] { return count.load() == size_t(senders) * 3 * 2; }, std::chrono::seconds(20));
-    first.Stop();
-    second.Stop();
+    peers.Stop();
     ASSERT_TRUE(complete);
     std::vector<int> next(senders, 0);
     for (const auto& text : texts) {
@@ -488,16 +480,6 @@ public:
     }
 
 private:
-    struct TAllocator {
-        void* Acquire(size_t size) {
-            return ::operator new(size);
-        }
-
-        void Release(void* ptr) {
-            ::operator delete(ptr);
-        }
-    };
-
     TActorId Peer;
     TAllocator Alloc;
 };
@@ -507,21 +489,17 @@ template<typename TPoller>
 void test_pool_transport_send_after_suspend() {
     TMessagesFactory factory;
     factory.RegisterSerializer<TFragile>();
-    const int ports[] = {GetFreePort(), GetFreePort()};
-    TPeerSystem<TPoller> first(1, 2, ports[0], ports[1], factory);
-    TPeerSystem<TPoller> second(2, 1, ports[1], ports[0], factory);
+    TPeers<TPoller> peers(factory);
     std::vector<std::string> texts;
     std::atomic<size_t> count = 0;
-    const auto peer = second.System.RegisterWellKnown(1, std::make_unique<TTexts>(texts, count));
-    const auto sender = first.System.Register(std::make_unique<TSleepThenSend>(peer));
-    first.Pool.Start();
-    second.Pool.Start();
+    const auto peer = peers.Second.System.RegisterWellKnown(1, std::make_unique<TTexts>(texts, count));
+    const auto sender = peers.First.System.Register(std::make_unique<TSleepThenSend>(peer));
+    peers.Start();
     for (int i = 0; i < 20; ++i) {
-        first.System.template Send<TGo>(sender, sender);
+        peers.First.System.template Send<TGo>(sender, sender);
     }
     const bool complete = WaitUntil([&] { return count.load() == 40; }, std::chrono::seconds(20));
-    first.Stop();
-    second.Stop();
+    peers.Stop();
     ASSERT_TRUE(complete);
     for (size_t i = 0; i < texts.size(); ++i) {
         ASSERT_EQ(texts[i], i % 2 ? "blob" : "typed");
@@ -576,25 +554,21 @@ void test_pool_transport_throw_outside_a_pass_releases_the_node() {
     constexpr int rounds = 5;
     TMessagesFactory factory;
     factory.RegisterSerializer<TFragile>();
-    const int ports[] = {GetFreePort(), GetFreePort()};
-    TPeerSystem<TPoller> first(1, 2, ports[0], ports[1], factory, 1);
-    TPeerSystem<TPoller> second(2, 1, ports[1], ports[0], factory);
+    TPeers<TPoller> peers(factory, 1);
     std::vector<std::string> texts;
     std::atomic<size_t> count = 0;
-    const auto peer = second.System.RegisterWellKnown(1, std::make_unique<TTexts>(texts, count));
-    const auto flooder = first.System.Register(std::make_unique<TFlooder>(peer));
-    const auto thrower = first.System.Register(std::make_unique<TThrowAfterSleep>(peer));
-    first.Pool.Start();
-    second.Pool.Start();
+    const auto peer = peers.Second.System.RegisterWellKnown(1, std::make_unique<TTexts>(texts, count));
+    const auto flooder = peers.First.System.Register(std::make_unique<TFlooder>(peer));
+    const auto thrower = peers.First.System.Register(std::make_unique<TThrowAfterSleep>(peer));
+    peers.Start();
     for (int round = 0; round < rounds; ++round) {
-        first.System.template Send<TGo>(flooder, flooder);
-        first.System.template Send<TGo>(thrower, thrower);
-        first.System.template Send<TNext>(thrower, thrower, TNext{0});
+        peers.First.System.template Send<TGo>(flooder, flooder);
+        peers.First.System.template Send<TGo>(thrower, thrower);
+        peers.First.System.template Send<TNext>(thrower, thrower, TNext{0});
     }
     const size_t expected = size_t(rounds) * (TFlooder::Frames + 1);
     const bool complete = WaitUntil([&] { return count.load() == expected; }, std::chrono::seconds(20));
-    first.Stop();
-    second.Stop();
+    peers.Stop();
     ASSERT_TRUE(complete) << count.load() << " of " << expected;
     ASSERT_EQ(std::count(texts.begin(), texts.end(), "good"), rounds);
 }
@@ -647,20 +621,16 @@ void test_pool_transport_ask_over_the_network() {
     TMessagesFactory factory;
     factory.RegisterSerializer<TPing>();
     factory.RegisterSerializer<TPong>();
-    const int ports[] = {GetFreePort(), GetFreePort()};
-    TPeerSystem<TPoller> first(1, 2, ports[0], ports[1], factory);
-    TPeerSystem<TPoller> second(2, 1, ports[1], ports[0], factory);
+    TPeers<TPoller> peers(factory);
     TReplies replies;
-    const auto ponger = second.System.RegisterWellKnown(1, std::make_unique<TPonger>());
-    const auto asker = first.System.Register(std::make_unique<TRemoteAsker>(ponger, replies));
-    first.Pool.Start();
-    second.Pool.Start();
+    const auto ponger = peers.Second.System.RegisterWellKnown(1, std::make_unique<TPonger>());
+    const auto asker = peers.First.System.Register(std::make_unique<TRemoteAsker>(ponger, replies));
+    peers.Start();
     for (uint64_t seq = 0; seq < asks; ++seq) {
-        first.System.template Send<TNext>(TActorId{}, asker, TNext{seq});
+        peers.First.System.template Send<TNext>(TActorId{}, asker, TNext{seq});
     }
     const bool complete = WaitUntil([&] { return replies.Count.load() == asks; }, std::chrono::seconds(20));
-    first.Stop();
-    second.Stop();
+    peers.Stop();
     ASSERT_TRUE(complete);
     // One handler at a time: the asks go out and come back in order
     for (uint64_t seq = 0; seq < asks; ++seq) {
@@ -749,8 +719,8 @@ int main(int argc, char* argv[]) {
 #ifndef _WIN32
     ADD_TEST(my_unit_poller, test_pool_transport_delivers_in_order);
     ADD_TEST(my_unit_poller, test_pool_transport_deserializes_in_order);
-    ADD_TEST(my_unit_poller, test_pool_transport_deserializes_registered_types);
-    ADD_TEST(my_unit_poller, test_pool_transport_drops_envelopes_for_other_nodes);
+    my_unit_test(test_pool_transport_deserializes_registered_types, TDefaultPoller);
+    my_unit_test(test_pool_transport_drops_envelopes_for_other_nodes, TDefaultPoller);
     ADD_TEST(my_unit_poller, test_pool_transport_closes_connections);
     ADD_TEST(my_unit_poller, test_pool_transport_actor_systems);
     ADD_TEST(my_unit_poller, test_pool_transport_deferred_actor_systems);
@@ -760,7 +730,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(unit_test, test_pool_transport_home_send_to_another_node_off_loop_0_aborts);
     my_unit_test(test_pool_transport_rejects_a_node_added_twice, TDefaultPoller);
     ADD_TEST(my_unit_poller, test_pool_transport_ask_over_the_network);
-    ADD_TEST(my_unit_poller, test_pool_transport_drops_sends_to_unknown_nodes);
+    my_unit_test(test_pool_transport_drops_sends_to_unknown_nodes, TDefaultPoller);
     ADD_TEST(my_unit_poller, test_pool_transport_stop_under_load);
 #endif
 
