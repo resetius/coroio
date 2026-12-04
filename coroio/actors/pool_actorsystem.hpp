@@ -471,16 +471,18 @@ private:
         }
     }
 
-    // Wakes one sleeping loop to steal; a hint, so a plain load first
-    void WakeThief() {
-        uint64_t idle = IdleMask_.load(std::memory_order_relaxed);
+    // Wakes one sleeping loop other than `self` to steal; a hint, so a plain load first. Not self:
+    // a pass that a reader runs leaves its loop's idle bit set, and a notify to itself costs a poll round.
+    void WakeThief(uint16_t self) {
+        const uint64_t others = ~(uint64_t(1) << self);
+        uint64_t idle = IdleMask_.load(std::memory_order_relaxed) & others;
         while (idle) {
             const uint64_t bit = idle & (~idle + 1);
             if (IdleMask_.fetch_and(~bit, std::memory_order_acq_rel) & bit) {
                 Loops_[std::countr_zero(bit)]->Notifier_.Notify();
                 return;
             }
-            idle = IdleMask_.load(std::memory_order_relaxed);
+            idle = IdleMask_.load(std::memory_order_relaxed) & others;
         }
     }
 
@@ -791,7 +793,7 @@ private:
                 return;
             }
             if (Local_.Size() > 1) {
-                System_.WakeThief();
+                System_.WakeThief(Index_);
             }
         }
 
@@ -806,7 +808,7 @@ private:
                 any = true;
             }
             if (Local_.Size() > 1) {
-                System_.WakeThief();
+                System_.WakeThief(Index_);
             }
             return any;
         }
