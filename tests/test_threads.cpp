@@ -905,7 +905,7 @@ void test_loop_thread_self_post_does_not_starve() {
     ASSERT_TRUE(yielderEnded);
 }
 
-// Join waits for every loop and rethrows the exception that ended one of them
+// Join waits for every loop and, if the failure hook returns, rethrows the exception that ended one of them
 void test_loop_pool_stop_and_join() {
     {
         TLoopPool<TSelect> pool(3);
@@ -918,7 +918,7 @@ void test_loop_pool_stop_and_join() {
     {
         TLoopPool<TFailingPoller> pool(3);
         pool.Poller(0).Fail.store(true);
-        pool.Start();
+        pool.Start([](std::exception_ptr) {});
         pool.Stop();
         std::string error;
         try {
@@ -935,8 +935,91 @@ void test_loop_pool_stop_and_join() {
         // The destructor stops and joins the loops, and drops their exceptions
         TLoopPool<TFailingPoller> pool(3);
         pool.Poller(1).Fail.store(true);
-        pool.Start();
+        pool.Start([](std::exception_ptr) {});
     }
+}
+
+namespace {
+
+// Its exception leaves resume(), as with any promise that rethrows, and ends the loop that resumed it.
+// The frame stays at its final suspend point, for the owner to destroy.
+struct TRethrowingTask {
+    struct promise_type {
+        TRethrowingTask get_return_object() {
+            return {std::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+
+        std::suspend_always initial_suspend() noexcept {
+            return {};
+        }
+
+        std::suspend_always final_suspend() noexcept {
+            return {};
+        }
+
+        void return_void() {
+        }
+
+        void unhandled_exception() {
+            throw;
+        }
+    };
+
+    std::coroutine_handle<promise_type> Handle;
+};
+
+// Posted, it starts inside the task runner of the loop, which keeps the exception (#304): it yields
+// first, so that the poller resumes it
+TRethrowingTask ThrowOnLoop(TSelect& poller) {
+    co_await poller.Yield();
+    throw std::runtime_error("task failed");
+}
+
+} // namespace
+
+// A task that throws past its loop reaches the failure hook on the thread of that loop; the other
+// loops run on until Stop, and Join rethrows the exception after a hook that returns
+void test_loop_pool_calls_failure_hook() {
+    TLoopPool<TSelect> pool(3);
+    auto task = ThrowOnLoop(pool.Poller(1));
+    std::atomic<int> calls = 0;
+    bool onFailedLoop = false;
+    std::string error;
+    pool.Start([&](std::exception_ptr exception) {
+        onFailedLoop = pool.OnThisThread(1);
+        try {
+            std::rethrow_exception(exception);
+        } catch (const std::runtime_error& ex) {
+            error = ex.what();
+        }
+        calls.fetch_add(1);
+    });
+    pool.Post(1, task.Handle);
+    const bool called = WaitFor([&] { return calls.load() > 0; });
+    pool.Stop();
+    std::string joined;
+    try {
+        pool.Join();
+    } catch (const std::runtime_error& ex) {
+        joined = ex.what();
+    }
+    task.Handle.destroy();
+    ASSERT_TRUE(called);
+    ASSERT_EQ(calls.load(), 1);
+    ASSERT_TRUE(onFailedLoop);
+    ASSERT_STREQ(error.c_str(), "task failed");
+    ASSERT_STREQ(joined.c_str(), "task failed");
+}
+
+// By default a failed loop stops the process: the other loops would serve on without it
+void test_loop_pool_aborts_on_failure_by_default() {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH({
+        TLoopPool<TFailingPoller> pool(2);
+        pool.Poller(1).Fail.store(true);
+        pool.Start();
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+    }, "TLoopPool: a loop failed: poll failed");
 }
 
 #endif // _WIN32
@@ -1084,6 +1167,8 @@ int main(int argc, char* argv[]) {
     ADD_TEST(my_unit_poller, test_grow_mailbox_wakes_consumer);
     ADD_TEST(my_unit_poller, test_grow_mailbox_stop_under_load);
     ADD_TEST(unit_test, test_loop_pool_stop_and_join);
+    ADD_TEST(unit_test, test_loop_pool_calls_failure_hook);
+    ADD_TEST(unit_test, test_loop_pool_aborts_on_failure_by_default);
 #endif
 
     return RUN_ALL_TESTS();

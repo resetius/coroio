@@ -4,6 +4,8 @@
 
 #include "loop_thread.hpp"
 
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
 
 namespace NNet {
@@ -11,6 +13,8 @@ namespace NNet {
 template<typename TPoller>
 class TLoopPool {
 public:
+    using TFailureHook = typename TLoopThread<TPoller>::TFailureHook;
+
     TLoopPool(int nthreads)
         : Threads_(nthreads)
     {
@@ -34,9 +38,18 @@ public:
         }
     }
 
-    void Start() {
+    /**
+     * @brief Starts every loop. Call once, from the owner thread.
+     *
+     * @param onFailure Called with the exception that ends a loop, on that loop's thread, see
+     *        `TLoopThread::Start()`; it may run on several loops at once. The other loops keep
+     *        running, so the default prints the error and aborts: the process would serve on without
+     *        the sockets, timers and actors of the failed loop. If the hook returns, `Join()`
+     *        rethrows the exception after `Stop()`.
+     */
+    void Start(TFailureHook onFailure = AbortOnFailure) {
         for (auto& thread : Threads_) {
-            thread->Start();
+            thread->Start(onFailure);
         }
     }
 
@@ -50,8 +63,8 @@ public:
     /**
      * @brief Waits for every loop thread, see `TLoopThread::Join()`. Owner thread only, not a loop of the pool.
      *
-     * @throws The exception of the lowest-numbered loop that failed, after all loops are joined;
-     *         the exceptions of the other loops are dropped.
+     * @throws The exception of the lowest-numbered loop that failed, after all loops are joined; the
+     *         exceptions of the other loops are dropped. Only with a hook passed to `Start()` that returns.
      */
     void Join() {
         std::exception_ptr error;
@@ -99,6 +112,18 @@ public:
     }
 
 private:
+    [[noreturn]] static void AbortOnFailure(std::exception_ptr error) {
+        try {
+            std::rethrow_exception(error);
+        } catch (const std::exception& ex) {
+            // One fprintf each: loops may fail at once, and operator<< on std::cerr from two threads races in libc++
+            std::fprintf(stderr, "TLoopPool: a loop failed: %s\n", ex.what());
+        } catch (...) {
+            std::fprintf(stderr, "TLoopPool: a loop failed\n");
+        }
+        std::abort();
+    }
+
     std::vector<std::unique_ptr<TLoopThread<TPoller>>> Threads_;
     size_t NextThread_ = 0;
 };
