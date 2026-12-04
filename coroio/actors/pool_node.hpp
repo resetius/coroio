@@ -251,22 +251,10 @@ private:
     // (2 MiB), 24-byte frames at 3.2M msg/s went 27 ms without one, and 256 KiB frames lost 8%.
     static constexpr auto MaxTimeBeforeYield = std::chrono::milliseconds(1);
 
-    // The writer waits here for Drain, which resumes it exactly once per wait
-    struct TWaitForDrain {
-        bool await_ready() const noexcept {
-            return false;
-        }
-
-        void await_suspend(std::coroutine_handle<>) const noexcept {
-        }
-
-        void await_resume() const noexcept {
-        }
-    };
-
     // Home loop. Starts in the constructor and sleeps until the first StartConnect or Drain.
+    // Drain resumes each of its waits exactly once.
     TFuture<void> Write() {
-        co_await TWaitForDrain{};
+        co_await std::suspend_always{};
         HomeThread_.store(std::this_thread::get_id(), std::memory_order_relaxed);
         // Restarts whenever the writer waits for a Drain
         TTime lastYield = TClock::now();
@@ -299,8 +287,8 @@ private:
                 }
             }
             if (size == 0) {
-                // The loop runs its other coroutines while the writer waits
-                co_await TWaitForDrain{};
+                // The loop runs its other coroutines while the writer waits for a Drain
+                co_await std::suspend_always{};
                 lastYield = TClock::now();
                 continue;
             }
