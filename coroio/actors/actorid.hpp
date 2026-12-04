@@ -20,6 +20,11 @@ using TCookie = uint16_t;
 /// Message type identifier
 using TMessageId = uint32_t;
 
+/// Local ids in [1, FirstDynamicActorId) are reserved for well-known actors.
+inline constexpr TLocalActorId FirstDynamicActorId = 128;
+/// Fixed cookie of well-known actors, so any node can build their `TActorId`.
+inline constexpr TCookie WellKnownCookie = 0;
+
 /**
  * @brief Globally unique identifier for actors across a distributed system
  *

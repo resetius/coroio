@@ -76,10 +76,10 @@ public:
 
     TActorId Register(IActor::TPtr actor) override;
 
-    /// Local ids in [1, FirstDynamicActorId) are reserved for well-known actors.
-    static constexpr TLocalActorId FirstDynamicActorId = 128;
-    /// Fixed cookie of well-known actors, so any node can build their `TActorId`.
-    static constexpr TCookie WellKnownCookie = 0;
+    /// See `NActors::FirstDynamicActorId`.
+    static constexpr TLocalActorId FirstDynamicActorId = NActors::FirstDynamicActorId;
+    /// See `NActors::WellKnownCookie`.
+    static constexpr TCookie WellKnownCookie = NActors::WellKnownCookie;
 
     /**
      * @brief Registers an actor under a fixed local id in [1, FirstDynamicActorId).

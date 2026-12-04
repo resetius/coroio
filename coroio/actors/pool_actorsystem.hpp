@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <bit>
+#include <bitset>
 #include <cstdlib>
 #include <exception>
 #include <functional>
@@ -20,6 +21,7 @@
 #include <optional>
 #include <queue>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -112,6 +114,26 @@ public:
      */
     TActorId Register(IActor::TPtr actor) {
         return Loops_[0]->Register(std::move(actor));
+    }
+
+    /**
+     * @brief Registers an actor under a fixed local id in [1, FirstDynamicActorId).
+     *
+     * The resulting id is `TActorId{nodeId, id, WellKnownCookie}`, so other nodes can address
+     * the actor without any discovery, as on `TActorSystem`. The id is free again once the
+     * actor has processed its `TPoison` and `ActorsSize()` has dropped.
+     *
+     * Only from a thread outside the pool: it may wait for a loop to drop late mail of an
+     * earlier actor under the id, which a loop cannot do while it waits. On a loop it aborts.
+     * @throws std::invalid_argument if the id is out of that range or taken.
+     */
+    TActorId RegisterWellKnown(TLocalActorId id, IActor::TPtr actor) {
+        for (const auto& loop : Loops_) {
+            if (loop->OnThisThread()) {
+                Unsupported("RegisterWellKnown on a thread of the pool");
+            }
+        }
+        return Loops_[0]->RegisterWellKnown(id, std::move(actor));
     }
 
     /// Low-level send with a pre-serialized blob. Any thread.
@@ -271,14 +293,50 @@ private:
         }
         TSlot& slot = FreshSlot(static_cast<TLocalActorId>(id));
         slot.State.store(Owned, std::memory_order_relaxed);
-        // Release: a sender that finds the mailbox finds the token taken
-        slot.Mailbox.store(new TGrowMailbox<TEnvelope>(MailboxCapacity), std::memory_order_release);
+        MakeMailbox(slot);
         return {static_cast<TLocalActorId>(id), &slot};
+    }
+
+    // The slot of well-known `id`, whose token the caller holds then, for a new actor
+    TSlot& TakeWellKnownSlot(TLocalActorId id) {
+        if (id == 0 || id >= FirstDynamicActorId) {
+            throw std::invalid_argument("TPoolActorSystem: a well-known id must be in [1, FirstDynamicActorId)");
+        }
+        {
+            std::lock_guard guard(FreeLock_);
+            if (WellKnown_[id]) {
+                throw std::invalid_argument("TPoolActorSystem: well-known id " + std::to_string(id) + " is taken");
+            }
+            WellKnown_[id] = true;
+        }
+        TSlot& slot = FreshSlot(id);
+        // Late mail of an earlier actor under this id may hold the token until its loop drops it
+        uint32_t idle = 0;
+        while (!slot.State.compare_exchange_weak(idle, Owned, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            idle = 0;
+            std::this_thread::yield();
+        }
+        slot.Cookie.store(WellKnownCookie, std::memory_order_relaxed);
+        MakeMailbox(slot);
+        return slot;
+    }
+
+    // The mailbox of a slot used for the first time, whose token the caller holds
+    static void MakeMailbox(TSlot& slot) {
+        if (!slot.Mailbox.load(std::memory_order_relaxed)) {
+            // Release: a sender that finds the mailbox finds the token taken
+            slot.Mailbox.store(new TGrowMailbox<TEnvelope>(MailboxCapacity), std::memory_order_release);
+        }
     }
 
     void FreeId(TLocalActorId id) {
         std::lock_guard guard(FreeLock_);
-        FreeIds_.push_back(id);
+        // Well-known ids are never handed out by Register
+        if (id < FirstDynamicActorId) {
+            WellKnown_[id] = false;
+        } else {
+            FreeIds_.push_back(id);
+        }
     }
 
     // A message of Schedule, until its timer fires or Cancel takes it
@@ -383,18 +441,27 @@ private:
 
         TActorId Register(IActor::TPtr actor) override {
             auto [id, slot] = System_.TakeSlot();
-            slot->Actor = std::move(actor);
-            slot->Started = false;
-            slot->LastLoop.store(Index_, std::memory_order_relaxed);
+            return Start(id, *slot, std::move(actor));
+        }
+
+        TActorId RegisterWellKnown(TLocalActorId id, IActor::TPtr actor) {
+            return Start(id, System_.TakeWellKnownSlot(id), std::move(actor));
+        }
+
+    private:
+        // The new actor of `slot`, whose token the caller holds
+        TActorId Start(TLocalActorId id, TSlot& slot, IActor::TPtr actor) {
+            slot.Actor = std::move(actor);
+            slot.Started = false;
+            slot.LastLoop.store(Index_, std::memory_order_relaxed);
             System_.Alive_.fetch_add(1, std::memory_order_relaxed);
-            const TActorId actorId{NodeId_, id, slot->Cookie.load(std::memory_order_relaxed)};
+            const TActorId actorId{NodeId_, id, slot.Cookie.load(std::memory_order_relaxed)};
             // The first run calls AfterRegister. Through the inbox: no loop runs the actor before a
             // handler that registers it is back, as on TActorSystem, where it runs after that handler.
             PushInbox(id);
             return actorId;
         }
 
-    private:
         // The handler that Run runs on this loop has suspended: its actor keeps the token, and the
         // next message waits until the handler finishes, see Continue
         void AddPendingFuture(TLocalActorId id, TFuture<void>&& future) override {
@@ -475,6 +542,11 @@ private:
         // True on the thread of this loop while it runs actors: a handler of this loop is the caller
         bool RunsHere() const {
             return Running_.load(std::memory_order_relaxed) == std::this_thread::get_id();
+        }
+
+        // True on the thread of this loop, also outside its passes; written once, see RunsHere
+        bool OnThisThread() const {
+            return Thread_.load(std::memory_order_relaxed) == std::this_thread::get_id();
         }
 
         // The caller holds the token of `id`
@@ -625,12 +697,13 @@ private:
             slot.Actor.reset();
             // Senders that still see the old cookie push mail that the next holder drops
             slot.Cookie.store(static_cast<TCookie>(self.Cookie() + 1), std::memory_order_relaxed);
-            System_.Alive_.fetch_sub(1, std::memory_order_acq_rel);
             auto* mailbox = slot.Mailbox.load(std::memory_order_relaxed);
             do {
                 while (mailbox->Pop()) { }
             } while (!Release(slot));
             System_.FreeId(id);
+            // Last: once ActorsSize() counts the actor out, its id may be registered again
+            System_.Alive_.fetch_sub(1, std::memory_order_acq_rel);
         }
 
         // Returns whether it spent the whole budget of the pass, so that more work may wait
@@ -653,6 +726,7 @@ private:
             // Woken on the loop's own thread: an eager coroutine must not be resumed elsewhere
             // from its first suspension (see TLoopThread::Post)
             co_await Poller->Yield();
+            Thread_.store(std::this_thread::get_id(), std::memory_order_relaxed);
             const uint64_t bit = uint64_t(1) << Index_;
             // A loop that stopped here would leave its actors without a word: stop the process
             try {
@@ -681,6 +755,8 @@ private:
         const uint16_t Index_;
         // The id of the loop's thread while it runs a pass, see RunsHere
         std::atomic<std::thread::id> Running_;
+        // The id of the loop's thread, from its first step
+        std::atomic<std::thread::id> Thread_;
         TNotifier<TPoller> Notifier_;
         TGrowMailbox<TLocalActorId> Inbox_;
         TRunQueue Local_;
@@ -704,9 +780,11 @@ private:
     // Bit i: loop i sleeps or is about to
     std::atomic<uint64_t> IdleMask_ = 0;
     std::atomic<size_t> Alive_ = 0;
-    std::atomic<uint64_t> NextId_ = 1;
+    std::atomic<uint64_t> NextId_ = FirstDynamicActorId;
+    // Guards the ids that are free and the well-known ones that are taken
     std::mutex FreeLock_;
     std::vector<TLocalActorId> FreeIds_;
+    std::bitset<FirstDynamicActorId> WellKnown_;
     std::mutex TimerLock_;
     std::unordered_map<unsigned, TTimer> Timers_;
     unsigned LastTimerId_ = 0;
