@@ -599,6 +599,18 @@ void test_pool_transport_throw_outside_a_pass_releases_the_node() {
     ASSERT_EQ(std::count(texts.begin(), texts.end(), "good"), rounds);
 }
 
+// A typed send to another node through Home() from a thread other than loop 0's aborts with a message
+void test_pool_transport_home_send_to_another_node_off_loop_0_aborts() {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH({
+        TMessagesFactory factory;
+        factory.RegisterSerializer<TFragile>();
+        TPeerSystem<TDefaultPoller> system(1, 2, GetFreePort(), GetFreePort(), factory);
+        system.Pool.Start();
+        system.System.Home().Send<TFragile>(TActorId{}, TActorId{2, 1, WellKnownCookie}, TFragile{"typed"});
+    }, "TPoolActorSystem::Send<T> works from any thread");
+}
+
 // A coroutine handler asks an actor of another node and gets its reply back over the network
 class TRemoteAsker : public ICoroActor {
 public:
@@ -698,6 +710,8 @@ void test_pool_transport_stop_under_load() {
 
 #endif // _WIN32
 
+#define TEST_SUITE_NAME "test_pool_transport"
+
 #define my_unit_test(f, a) RegisterTest(#f, #a, f<a>)
 #define my_unit_test2(f, a, b) my_unit_test(f, a); my_unit_test(f, b)
 #define my_unit_test3(f, a, b, c) my_unit_test2(f, a, b); my_unit_test(f, c)
@@ -731,6 +745,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(my_unit_poller, test_pool_transport_writer_that_throws_releases_the_node);
     ADD_TEST(my_unit_poller, test_pool_transport_send_after_suspend);
     ADD_TEST(my_unit_poller, test_pool_transport_throw_outside_a_pass_releases_the_node);
+    ADD_TEST(unit_test, test_pool_transport_home_send_to_another_node_off_loop_0_aborts);
     ADD_TEST(my_unit_poller, test_pool_transport_ask_over_the_network);
     ADD_TEST(my_unit_poller, test_pool_transport_drops_sends_to_unknown_nodes);
     ADD_TEST(my_unit_poller, test_pool_transport_stop_under_load);

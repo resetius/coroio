@@ -94,8 +94,8 @@ public:
      * the pool is not started afterwards: it destroys the coroutines it left on the pollers of the
      * pool, and a `Schedule` from outside the loops leaves a task in the pool that refers to it.
      *
-     * @param logger Optional; called on the loops of the pool, from several at once, about the
-     *        failures of the transport.
+     * @param logger Optional; called about the failures of the transport, on the loops of the pool,
+     *        from several at once, and on the thread of a send to a node that was not added.
      * @throws std::invalid_argument if the pool has no loops or more than 64.
      */
     explicit TPoolActorSystem(TLoopPool<TPoller>& pool, TNodeId nodeId = 1, std::function<void(const std::string&)> logger = {})
@@ -159,7 +159,7 @@ public:
         Loops_[0]->Send(sender, recipient, messageId, std::move(blob));
     }
 
-    /// Sends a typed message, see `IActorRuntime::Send<T>`. Any thread.
+    /// Sends a typed message, see `IActorRuntime::Send<T>`. Any thread, to any node.
     template<typename T, typename... Args>
     void Send(TActorId sender, TActorId recipient, Args&&... args) {
         if constexpr (!is_local_message_v<T>) {
@@ -230,9 +230,11 @@ public:
     /**
      * @brief The runtime of loop 0, for code that is not a handler.
      *
-     * `Register`, `Send`, `Schedule` and `Cancel` through it work from any thread. `Ask`
-     * resumes the asker on loop 0, and `Sleep` and `CreateNotifier` use the poller of loop 0:
-     * call them on the thread of loop 0, as a server whose sockets are on loop 0 does.
+     * `Register`, `Send`, `Schedule` and `Cancel` through it work from any thread, except a typed
+     * `Send<T>` to another node: that one aborts off the thread of loop 0, and
+     * `TPoolActorSystem::Send<T>` is the way from other threads. `Ask` resumes the asker on loop 0,
+     * and `Sleep` and `CreateNotifier` use the poller of loop 0: call them on the thread of loop 0,
+     * as a server whose sockets are on loop 0 does.
      */
     IActorRuntime& Home() {
         return *Loops_[0];
@@ -665,7 +667,8 @@ private:
             // The next pass flushes the node
             const bool inPass = RunsHere();
             if (!inPass && !System_.Pool_.OnThisThread(Index_)) {
-                Unsupported("a typed send to another node through a handler's context on another thread");
+                Unsupported("a typed send to another node from another thread through Home() or a context "
+                    "(TPoolActorSystem::Send<T> works from any thread)");
             }
             MarkDirty(recipient.NodeId(), inPass);
             Stream_.Begin(*node);
