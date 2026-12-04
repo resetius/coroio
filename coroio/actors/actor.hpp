@@ -923,7 +923,13 @@ private:
         if constexpr (is_local_message_v<T>) {
             DropLocalMessage(recipient);
         } else if (auto* stream = RemoteStream(recipient)) {
-            SerializeFarInplace<T>(*stream, sender, recipient, std::forward<Args>(args)...);
+            try {
+                SerializeFarInplace<T>(*stream, sender, recipient, std::forward<Args>(args)...);
+            } catch (...) {
+                // Off the normal path: a stream that holds a lock gives it back before the throw goes on
+                AbandonRemoteStream();
+                throw;
+            }
         }
     }
 
@@ -935,6 +941,9 @@ private:
     // One hook per remote send on purpose: a second one after the write costs 8-18 instructions
     // per send, a callback that writes the frame 18-23 (about 3% of an empty ping on the rpi5).
     virtual IOutputStream* RemoteStream(TActorId recipient) = 0;
+    /// The frame of the last `RemoteStream` threw before its `Commit`: the stream gives back what it
+    /// holds. The single-thread engine holds nothing; the frame stays uncommitted.
+    virtual void AbandonRemoteStream() { }
     /// A `LocalMessage` type was sent to a remote `recipient`.
     virtual void DropLocalMessage(TActorId recipient) = 0;
     /// Resumes `handle`, which suspended on the loop of this runtime, on that loop. Any thread.

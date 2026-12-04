@@ -8,6 +8,7 @@
 #include <coroio/loop_pool.hpp>
 
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <coroutine>
 #include <cstdio>
@@ -20,11 +21,13 @@
 namespace NNet {
 namespace NActors {
 
-/// The producer lock of `TPoolNode`, held for one frame: a header and a copy or a short serialization.
+/// The producer lock of `TPoolNode`, held for one frame. A typed send holds it while it builds the
+/// message from its arguments, sizes and serializes it: send large payloads as blobs of a type with a
+/// payload writer (`TMessagesFactory::RegisterPayloadWriter`), which the writer fills outside the lock.
 // Not std::mutex: glibc's lock and unlock cost 100 instructions per frame on the rpi5 (callgrind,
 // 0 B ping with --threads 1), this one about 10. A waiter spins and yields its thread, never sleeps:
-// a holder preempted inside a frame keeps its waiters spinning until it runs again. Fine for a hold
-// this short; to be measured with Q3, where threads outside the pool send too.
+// a holder preempted inside a frame keeps its waiters spinning until it runs again. Fine for short
+// holds; to be measured with Q3, where threads outside the pool send too.
 class TFrameLock {
 public:
     void lock() noexcept {
@@ -139,9 +142,9 @@ public:
     /**
      * @brief Writes whole frames into the node as an `IOutputStream`, e.g. for `SerializeFarInplace`.
      *
-     * The first call of a frame takes `ProducerLock()`, and its `Commit` releases it. A writer that
-     * throws before `Commit` leaves the lock taken: `Release()` and the destructor give it back, and the
-     * next `Acquire` reuses the bytes of the uncommitted frame. One stream per thread.
+     * The first call of a frame takes `ProducerLock()`, unless `Begin` took it, and its `Commit` releases
+     * it. A writer that throws before `Commit` leaves the lock taken: `Release()` and the destructor give
+     * it back, and the next `Acquire` reuses the bytes of the uncommitted frame. One stream per thread.
      */
     class TFrames final : public IOutputStream {
     public:
@@ -158,24 +161,32 @@ public:
         TFrames(const TFrames&) = delete;
         TFrames& operator=(const TFrames&) = delete;
 
-        /// The node of the next frames; gives back a lock that a frame of the current one holds
-        void Reset(TPoolNode& node) {
-            Release();
+        /// Starts a frame into `node` and takes its lock now. The previous frame was committed or
+        /// released (`SendFar` releases a frame that throws, see `AbandonRemoteStream`).
+        void Begin(TPoolNode& node) {
+            assert(!Locked_ && "the previous frame holds the lock");
             Node_ = &node;
+            Node_->Lock_.lock();
+            Locked_ = true;
         }
 
         std::span<char> Acquire(size_t size) override {
-            Lock();
+            if (!Locked_) [[unlikely]] {
+                return LockAndAcquire(size);
+            }
             return Node_->Acquire(size);
         }
 
         void Commit(size_t size) override {
             Node_->Commit(size);
-            Release();
+            Locked_ = false;
+            Node_->Lock_.unlock();
         }
 
         uint64_t Offset() const override {
-            Lock();
+            if (!Locked_) [[unlikely]] {
+                Lock();
+            }
             return Node_->Offset();
         }
 
@@ -189,10 +200,16 @@ public:
 
     private:
         void Lock() const {
-            if (!Locked_) {
-                Node_->Lock_.lock();
-                Locked_ = true;
-            }
+            Node_->Lock_.lock();
+            Locked_ = true;
+        }
+
+        // Out of line and a tail call, so that Acquire after Begin stays a leaf: with the lock inside,
+        // g++ 15 gave it a stack frame, 29 instructions per frame instead of 14 (rpi5, callgrind, 0 B ping
+        // with --threads 1)
+        [[gnu::noinline]] std::span<char> LockAndAcquire(size_t size) {
+            Lock();
+            return Node_->Acquire(size);
         }
 
         TPoolNode* Node_ = nullptr;
@@ -234,8 +251,7 @@ public:
         if (Scheduled_.exchange(true, std::memory_order_acq_rel)) {
             return;
         }
-        // Only the home loop writes HomeThread_, so no other thread finds its own id there
-        if (HomeThread_.load(std::memory_order_relaxed) == std::this_thread::get_id()) {
+        if (Pool_.OnThisThread(Home_)) {
             Writer_.raw().resume();
         } else {
             Pool_.Post(Home_, Writer_.raw());
@@ -247,17 +263,11 @@ public:
     }
 
 private:
-    // A poll round per millisecond of writing: ~12 us on the Mac (kevent), about 1%. Counted by bytes
-    // (2 MiB), 24-byte frames at 3.2M msg/s went 27 ms without one, and 256 KiB frames lost 8%.
-    static constexpr auto MaxTimeBeforeYield = std::chrono::milliseconds(1);
-
     // Home loop. Starts in the constructor and sleeps until the first StartConnect or Drain.
     // Drain resumes each of its waits exactly once.
     TFuture<void> Write() {
         co_await std::suspend_always{};
-        HomeThread_.store(std::this_thread::get_id(), std::memory_order_relaxed);
-        // Restarts whenever the writer waits for a Drain
-        TTime lastYield = TClock::now();
+        TYieldClock yieldClock;
         while (true) {
             if (!Connected_) {
                 uint64_t offset = 0;
@@ -289,7 +299,7 @@ private:
             if (size == 0) {
                 // The loop runs its other coroutines while the writer waits for a Drain
                 co_await std::suspend_always{};
-                lastYield = TClock::now();
+                yieldClock.Restart();
                 continue;
             }
             WritePayloads(Sending_.Data(), SendingDeferred_);
@@ -303,9 +313,9 @@ private:
             // A write that does not block does not suspend: without this producers on other loops would
             // keep this loop from its other coroutines. Yield() lets the poller poll first, also when the
             // timers resumed the writer: ProcessTimers keeps a timer added in its round for the next (#244).
-            if (TClock::now() - lastYield >= MaxTimeBeforeYield) {
+            if (yieldClock.Due()) {
                 co_await Poller_.Yield();
-                lastYield = TClock::now();
+                yieldClock.Restart();
             }
         }
     }
@@ -320,8 +330,6 @@ private:
 
     // Set while the writer runs or is woken; clear while it waits for Drain
     std::atomic<bool> Scheduled_ = false;
-    // The thread of the home loop, once the writer has run there
-    std::atomic<std::thread::id> HomeThread_;
 
     // Producer side, under Lock_
     TFrameLock Lock_;

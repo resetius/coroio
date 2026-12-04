@@ -5,6 +5,7 @@
 #include <coroio/grow_mailbox.hpp>
 #include <coroio/corochain.hpp>
 
+#include <atomic>
 #include <cassert>
 #include <coroutine>
 #include <exception>
@@ -87,6 +88,12 @@ public:
         return Loop_.Poller();
     }
 
+    /// True on the thread of the loop once it has started; also after `Join()`, for a new thread
+    /// that gets the same id. Any thread.
+    bool OnThisThread() const {
+        return Id_.load(std::memory_order_relaxed) == std::this_thread::get_id();
+    }
+
     /**
      * @brief Starts the loop thread. Call once, from the owner thread.
      *
@@ -99,6 +106,8 @@ public:
     void Start(TFailureHook onFailure = {}) {
         assert(!Thread_.joinable() && "TLoopThread is started once");
         Thread_ = std::thread([this, onFailure = std::move(onFailure)] {
+            // Only this thread writes its own id, so no other thread finds its id here
+            Id_.store(std::this_thread::get_id(), std::memory_order_relaxed);
             try {
                 Loop_.Loop();
             } catch (...) {
@@ -219,6 +228,8 @@ private:
     TFuture<void> TaskWaiter_;
     std::exception_ptr Error_;
     std::thread Thread_;
+    // The id of Thread_, written by that thread: other threads may not read Thread_ while Start runs
+    std::atomic<std::thread::id> Id_;
 };
 
 #endif // _WIN32

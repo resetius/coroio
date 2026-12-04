@@ -1,6 +1,7 @@
 #pragma once
 
 #include "actorsystem.hpp"
+#include "inbound.hpp"
 
 #include <coroio/accept_errors.hpp>
 #include <coroio/grow_mailbox.hpp>
@@ -244,9 +245,29 @@ private:
         TFuture<void> Reader;
     };
 
-    static constexpr size_t ReadSize = 512 * 1024;
-    static constexpr size_t InflightBytes = 16 * 1024 * 1024;
-    static constexpr size_t MaxBytesBeforeYield = 2 * 1024 * 1024;
+    // Hands the envelopes of each read to the delivery in one batch
+    struct TBatcher {
+        bool Full() const {
+            return Delivery.Full();
+        }
+
+        void Deliver(TEnvelope&& envelope, size_t bytes) {
+            if (!Batch) {
+                Batch = std::make_unique<TEnvelopeBatch>();
+            }
+            Batch->Bytes += bytes;
+            Batch->Envelopes.push_back(std::move(envelope));
+        }
+
+        void Flush() {
+            if (Batch) {
+                Delivery.Deliver(std::move(Batch));
+            }
+        }
+
+        TDelivery& Delivery;
+        std::unique_ptr<TEnvelopeBatch> Batch;
+    };
 
     TFuture<void> Accept() {
         while (true) {
@@ -267,74 +288,9 @@ private:
         }
     }
 
-    // False if the deserializer throws: the envelope is then dropped
-    bool Deserialize(TEnvelope& envelope) {
-        try {
-            envelope.Blob = Factory_->DeserializeFar(envelope.MessageId, std::move(envelope.Blob));
-            return true;
-        } catch (const std::exception& e) {
-            if (Logger_) {
-                Logger_("Cannot deserialize message " + std::to_string(envelope.MessageId)
-                    + " for " + envelope.Recipient.ToString() + ": " + e.what());
-            }
-            return false;
-        }
-    }
-
     TFuture<void> Read(TSocket& socket) {
-        TEnvelopeReader envelopeReader(InflightBytes, /*lowWatermark = */ 1024);
-        size_t bytesRead = 0;
-        try {
-            while (true) {
-                while (Delivery_.Full()) {
-                    co_await Poller_.Sleep(std::chrono::milliseconds(1));
-                }
-                auto buffer = envelopeReader.Acquire(ReadSize);
-                auto size = co_await socket.ReadSome(buffer.data(), buffer.size());
-                if (size < 0) {
-                    continue;
-                }
-                if (size == 0) {
-                    throw std::runtime_error("Socket closed");
-                }
-                envelopeReader.Commit(size);
-
-                std::unique_ptr<TEnvelopeBatch> batch;
-                while (auto envelope = envelopeReader.Pop()) {
-                    if (envelope->Recipient.NodeId() != NodeId_) [[unlikely]] {
-                        if (Logger_) {
-                            Logger_("Received message for different node: " + envelope->Recipient.ToString());
-                        }
-                        continue;
-                    }
-                    const size_t bytes = envelope->Blob.Size + sizeof(THeader);
-                    if (Factory_ && !Deserialize(*envelope)) {
-                        continue;
-                    }
-                    if (!batch) {
-                        batch = std::make_unique<TEnvelopeBatch>();
-                    }
-                    batch->Bytes += bytes;
-                    batch->Envelopes.push_back(std::move(*envelope));
-                }
-                if (batch) {
-                    Delivery_.Deliver(std::move(batch));
-                }
-
-                // A read that does not block does not suspend: without this a busy peer
-                // would keep the loop from the other connections.
-                bytesRead += size;
-                if (bytesRead >= MaxBytesBeforeYield) {
-                    bytesRead = 0;
-                    co_await Poller_.Yield();
-                }
-            }
-        } catch (const std::exception& e) {
-            if (Logger_) {
-                Logger_(std::string("Error in InboundConnection: ") + e.what());
-            }
-        }
-        socket.Close();
+        TBatcher batcher{Delivery_};
+        co_await ReadInbound<TEnvelopeReader>(socket, Poller_, NodeId_, Factory_, Logger_, batcher);
     }
 
     TPoller& Poller_;

@@ -88,6 +88,11 @@ public:
         Threads_[index]->Submit(std::move(task));
     }
 
+    /// True on the thread of loop `index`, see `TLoopThread::OnThisThread()`. Any thread.
+    bool OnThisThread(size_t index) const {
+        return Threads_[index]->OnThisThread();
+    }
+
     /// Resumes `handle` on loop `index`, see `TLoopThread::Post()`. Any thread.
     void Post(size_t index, std::coroutine_handle<> handle) {
         Threads_[index]->Post(handle);

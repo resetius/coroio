@@ -1,301 +1,11 @@
-#include <atomic>
-#include <chrono>
-#include <cstring>
-#include <functional>
-#include <memory>
-#include <stdexcept>
-#include <string>
-#include <string_view>
-#include <thread>
-#include <type_traits>
-#include <vector>
-
-#include <coroio/all.hpp>
-#include <coroio/actors/actorsystem.hpp>
 #include <coroio/actors/threaded_inbound.hpp>
 #include <coroio/actors/threaded_node.hpp>
-#include <coroio/loop_thread.hpp>
 
-#include "testlib.h"
-
-using namespace NNet;
-using namespace NNet::NActors;
+#include "inbound_testlib.h"
 
 #ifndef _WIN32
 
-struct TText {
-    static constexpr TMessageId MessageId = 60;
-    std::string Value;
-};
-
-struct TAlignedText {
-    static constexpr TMessageId MessageId = 61;
-    static constexpr size_t PayloadAlignment = 16;
-    std::string Value;
-};
-
-struct TPing {
-    static constexpr TMessageId MessageId = 62;
-    static constexpr size_t PayloadAlignment = 16;
-    uint64_t Seq;
-    uint64_t Check;
-};
-
-struct TPong {
-    static constexpr TMessageId MessageId = 63;
-    uint64_t Seq;
-    uint64_t Check;
-};
-
-// Remembers the thread that deserialized it; a payload "BAD" does not deserialize
-struct TTraced {
-    static constexpr TMessageId MessageId = 64;
-    std::string Value;
-    std::thread::id ReadOn;
-};
-
-// Sent as a Near blob, so a TThreadedNode defers it; the TMark of the same Seq follows it
-struct TBulk {
-    static constexpr TMessageId MessageId = 65;
-    uint64_t Seq = 0;
-    std::string Value;
-    std::thread::id ReadOn;
-};
-
-// Aligned: it follows bulks of any size, and the V2 reader leaves an unaligned POD unaligned
-struct TMark {
-    static constexpr TMessageId MessageId = 66;
-    static constexpr size_t PayloadAlignment = 16;
-    uint64_t Seq;
-};
-
-namespace NNet::NActors {
-
-template<>
-size_t SerializedSize<TText>(const TText& obj) {
-    return obj.Value.size();
-}
-
-template<>
-void DeserializeFrom<TText>(TText& obj, TBlob& blob) {
-    obj.Value.assign(static_cast<const char*>(blob.Data.get()), blob.Size);
-}
-
-template<>
-void DeserializeFrom<TAlignedText>(TAlignedText& obj, TBlob& blob) {
-    obj.Value.assign(static_cast<const char*>(blob.Data.get()), blob.Size);
-}
-
-template<>
-size_t SerializedSize<TTraced>(const TTraced& obj) {
-    return obj.Value.size();
-}
-
-template<>
-void SerializeTo<TTraced>(const TTraced& obj, std::span<char> out) {
-    std::memcpy(out.data(), obj.Value.data(), out.size());
-}
-
-template<>
-void DeserializeFrom<TTraced>(TTraced& obj, TBlob& blob) {
-    obj.Value.assign(static_cast<const char*>(blob.Data.get()), blob.Size);
-    if (obj.Value == "BAD") {
-        throw std::runtime_error("bad payload");
-    }
-    obj.ReadOn = std::this_thread::get_id();
-}
-
-template<>
-size_t SerializedSize<TBulk>(const TBulk& obj) {
-    return sizeof(obj.Seq) + obj.Value.size();
-}
-
-template<>
-void SerializeTo<TBulk>(const TBulk& obj, std::span<char> out) {
-    std::memcpy(out.data(), &obj.Seq, sizeof(obj.Seq));
-    std::memcpy(out.data() + sizeof(obj.Seq), obj.Value.data(), obj.Value.size());
-}
-
-template<>
-void DeserializeFrom<TBulk>(TBulk& obj, TBlob& blob) {
-    if (blob.Size < sizeof(obj.Seq)) {
-        throw std::runtime_error("short bulk");
-    }
-    const char* data = static_cast<const char*>(blob.Data.get());
-    std::memcpy(&obj.Seq, data, sizeof(obj.Seq));
-    obj.Value.assign(data + sizeof(obj.Seq), blob.Size - sizeof(obj.Seq));
-    obj.ReadOn = std::this_thread::get_id();
-}
-
-template<>
-void SerializeTo<TText>(const TText& obj, std::span<char> out) {
-    std::memcpy(out.data(), obj.Value.data(), out.size());
-}
-
-template<>
-size_t SerializedSize<TAlignedText>(const TAlignedText& obj) {
-    return obj.Value.size();
-}
-
-template<>
-void SerializeTo<TAlignedText>(const TAlignedText& obj, std::span<char> out) {
-    std::memcpy(out.data(), obj.Value.data(), out.size());
-}
-
-} // namespace NNet::NActors
-
 namespace {
-
-constexpr TNodeId LocalNode = 1;
-constexpr TNodeId RemoteNode = 2;
-constexpr TNodeId OtherNode = 3;
-// The bound of one read of an inbound connection
-constexpr size_t ReadSize = 512 * 1024;
-
-struct TVectorStream {
-    std::string Data;
-
-    std::span<char> Acquire(size_t size) {
-        const size_t committed = Data.size();
-        Data.resize(committed + size);
-        return {Data.data() + committed, size};
-    }
-
-    void Commit(size_t) {
-    }
-
-    uint64_t Offset() const {
-        return Data.size();
-    }
-};
-
-// Mostly small payloads; every 64th one is between 64 and 256 KiB
-size_t MixedSize(uint32_t seq) {
-    return seq % 64 == 63 ? 64 * 1024 + (seq * 7919) % (192 * 1024) : (seq * 31) % 200;
-}
-
-std::string MakePayload(uint32_t connection, uint32_t seq, size_t size) {
-    return std::to_string(connection) + ":" + std::to_string(seq) + ":"
-        + std::string(size, static_cast<char>('a' + (connection * 7 + seq) % 26));
-}
-
-// Odd frames ask for an aligned payload
-TMessageId MessageIdOf(uint32_t seq) {
-    return seq % 2 ? TAlignedText::MessageId : TText::MessageId;
-}
-
-TActorId SenderOf(uint32_t connection) {
-    return TActorId(RemoteNode, connection + 1, 1);
-}
-
-void WriteFrame(TVectorStream& stream, TActorId recipient, uint32_t connection, uint32_t seq, size_t size) {
-    auto payload = MakePayload(connection, seq, size);
-    if (MessageIdOf(seq) == TAlignedText::MessageId) {
-        SerializeFarInplace<TAlignedText>(stream, SenderOf(connection), recipient, TAlignedText{std::move(payload)});
-    } else {
-        SerializeFarInplace<TText>(stream, SenderOf(connection), recipient, TText{std::move(payload)});
-    }
-}
-
-// The stream of one connection: frames 0, 1, ... in order
-std::string MakeStream(TActorId recipient, uint32_t connection, uint32_t frames, size_t (*size)(uint32_t) = MixedSize) {
-    TVectorStream stream;
-    for (uint32_t seq = 0; seq < frames; ++seq) {
-        WriteFrame(stream, recipient, connection, seq, size(seq));
-    }
-    return stream.Data;
-}
-
-// What TRecorder has seen of the connections
-struct TRecord {
-    TRecord(size_t connections, bool aligned, size_t (*size)(uint32_t) = MixedSize)
-        : Next(connections)
-        , Aligned(aligned)
-        , Size(size)
-    { }
-
-    void Fail(const std::string& error) {
-        if (Error.empty()) {
-            Error = error;
-        }
-    }
-
-    std::vector<uint32_t> Next;
-    bool Aligned;
-    size_t (*Size)(uint32_t);
-    // The inbound deserializes TText and TAlignedText, so the actor gets Near blobs
-    bool Near = false;
-    size_t Received = 0;
-    std::string Error;
-};
-
-// Checks that every connection delivers its frames intact and in order
-class TRecorder : public IActor {
-public:
-    explicit TRecorder(TRecord& record)
-        : Record(record)
-    { }
-
-    void Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx) override {
-        const uint32_t connection = ctx->Sender().ActorId() - 1;
-        if (connection >= Record.Next.size()) {
-            Record.Fail("unknown sender " + ctx->Sender().ToString());
-            return;
-        }
-        const uint32_t seq = Record.Next[connection]++;
-        const std::string expected = MakePayload(connection, seq, Record.Size(seq));
-        const std::string frame = "frame " + std::to_string(seq) + " of connection " + std::to_string(connection);
-        const bool near = blob.Type == TBlob::PointerType::Near;
-        std::string_view payload(static_cast<const char*>(blob.Data.get()), blob.Size);
-        if (near) {
-            payload = messageId == TText::MessageId
-                ? std::string_view(static_cast<const TText*>(blob.Data.get())->Value)
-                : std::string_view(static_cast<const TAlignedText*>(blob.Data.get())->Value);
-        }
-        if (messageId != MessageIdOf(seq) || near != Record.Near || payload != expected) {
-            Record.Fail(frame + " differs");
-        }
-        if (Record.Aligned && !near && messageId == TAlignedText::MessageId && reinterpret_cast<uintptr_t>(blob.Data.get()) % 16 != 0) {
-            Record.Fail(frame + " is not aligned");
-        }
-        ++Record.Received;
-    }
-
-    TRecord& Record;
-};
-
-template<typename TPoller, typename TPredicate>
-bool Pump(TLoop<TPoller>& loop, TPredicate predicate, std::chrono::milliseconds timeout = std::chrono::seconds(60)) {
-    const auto deadline = TClock::now() + timeout;
-    while (!predicate()) {
-        if (TClock::now() > deadline) {
-            return false;
-        }
-        loop.Step();
-    }
-    return true;
-}
-
-// Waits on the test thread without running any loop
-template<typename TPredicate>
-bool WaitUntil(TPredicate predicate, std::chrono::milliseconds timeout = std::chrono::seconds(60)) {
-    const auto deadline = TClock::now() + timeout;
-    while (!predicate()) {
-        if (TClock::now() > deadline) {
-            return false;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return true;
-}
-
-template<typename TPoller>
-typename TPoller::TSocket Listen(TPoller& poller, const TAddress& address) {
-    typename TPoller::TSocket listener(poller, address.Domain());
-    listener.Bind(address);
-    listener.Listen();
-    return listener;
-}
 
 /**
  * An actor system on the loop of the test thread whose inbound connections are read
@@ -347,85 +57,6 @@ struct TInboundSetup {
     std::unique_ptr<TInbound> Inbound;
 };
 
-// Deserializes the payloads of the test streams
-void RegisterTexts(TMessagesFactory& factory) {
-    factory.RegisterDeserializer<TText>();
-    factory.RegisterDeserializer<TAlignedText>();
-}
-
-/// Writes prepared streams to `address` from a thread of its own, one connection per
-/// stream, in pieces of 64 KiB. After its stream a connection shuts its side down and
-/// waits for the inbound to close the other one.
-template<typename TPoller>
-class TClients {
-public:
-    using TSocket = typename TPoller::TSocket;
-
-    TClients(const TAddress& address, std::vector<std::string> streams)
-        : Streams_(std::move(streams))
-        , Written_(Streams_.size())
-        , Ended_(Streams_.size())
-    {
-        Sockets_.reserve(Streams_.size());
-        for (size_t i = 0; i < Streams_.size(); ++i) {
-            Sockets_.emplace_back(Io_.Poller(), address.Domain());
-        }
-        for (size_t i = 0; i < Streams_.size(); ++i) {
-            Writers_.push_back(Write(i, address));
-        }
-        Io_.Start();
-    }
-
-    ~TClients() {
-        Stop();
-    }
-
-    void Stop() {
-        Io_.Stop();
-        Io_.Join();
-    }
-
-    /// Bytes of stream `index` written so far. Any thread.
-    size_t Written(size_t index) const {
-        return Written_[index].load();
-    }
-
-    size_t Size(size_t index) const {
-        return Streams_[index].size();
-    }
-
-    /// The inbound has closed connection `index`. Any thread.
-    bool Ended(size_t index) const {
-        return Ended_[index].load();
-    }
-
-private:
-    TFuture<void> Write(size_t index, TAddress address) {
-        auto& socket = Sockets_[index];
-        const auto& stream = Streams_[index];
-        co_await socket.Connect(address);
-        constexpr size_t piece = 64 * 1024;
-        for (size_t pos = 0; pos < stream.size(); pos += piece) {
-            const size_t size = std::min(piece, stream.size() - pos);
-            co_await TByteWriter(socket).Write(stream.data() + pos, size);
-            Written_[index] += size;
-        }
-        ::shutdown(socket.Fd(), SHUT_WR);
-        char byte;
-        while (co_await socket.ReadSome(&byte, 1) != 0) {
-        }
-        Ended_[index] = true;
-        socket.Close();
-    }
-
-    TLoopThread<TPoller> Io_;
-    std::vector<std::string> Streams_;
-    std::vector<std::atomic<size_t>> Written_;
-    std::vector<std::atomic<bool>> Ended_;
-    std::vector<TSocket> Sockets_;
-    std::vector<TFuture<void>> Writers_;
-};
-
 } // namespace
 
 // Three connections at once, small and large frames: every connection delivers its
@@ -446,7 +77,7 @@ void RunDeliversInOrder(bool deserialize) {
     }
     TClients<TPoller> clients(setup.Address, std::move(streams));
 
-    const bool complete = Pump(setup.Loop, [&] { return record.Received == connections * frames || !record.Error.empty(); });
+    const bool complete = Pump(setup.Loop, [&] { return record.Received == connections * frames || record.Failed; });
     const bool closed = Pump(setup.Loop, [&] { return setup.Closed.load() == int(connections); });
     const bool ended = WaitUntil([&] { return clients.Ended(0) && clients.Ended(1) && clients.Ended(2); });
     clients.Stop();
@@ -467,10 +98,6 @@ void test_threaded_inbound_delivers_in_order() {
 template<typename TPoller, typename TReader>
 void test_threaded_inbound_deserializes_in_order() {
     RunDeliversInOrder<TPoller, TReader>(true);
-}
-
-size_t LargeSize(uint32_t) {
-    return 64 * 1024;
 }
 
 // The actor loop does not run: the delivery fills up to its limit plus at most one read,
@@ -501,7 +128,7 @@ void RunBackpressure(bool deserialize) {
     });
     const size_t queued = setup.Delivery.QueuedBytes();
 
-    const bool complete = Pump(setup.Loop, [&] { return record.Received == frames || !record.Error.empty(); });
+    const bool complete = Pump(setup.Loop, [&] { return record.Received == frames || record.Failed; });
     clients.Stop();
     setup.Stop();
     ASSERT_TRUE(filled);
@@ -609,7 +236,7 @@ void test_threaded_inbound_drops_envelopes_for_other_nodes() {
     setup.Stop();
     ASSERT_TRUE(closed);
     ASSERT_TRUE(record.Error.empty()) << record.Error;
-    ASSERT_EQ(record.Received, 3u);
+    ASSERT_EQ(record.Received.load(), 3u);
     ASSERT_EQ(setup.Dropped.load(), 3);
 }
 
@@ -630,53 +257,6 @@ void test_threaded_inbound_closes_and_forgets_connections() {
     ASSERT_TRUE(record.Error.empty()) << record.Error;
     ASSERT_EQ(setup.Inbound->Connections(), 1u);
 }
-
-class TPonger : public IBehaviorActor, public TBehavior<TPonger, TPing> {
-public:
-    TPonger() {
-        Become(this);
-    }
-
-    void Receive(TPing&& ping, TBlob, TActorContext::TPtr ctx) {
-        ctx->Send<TPong>(ctx->Sender(), TPong{ping.Seq, ping.Check});
-    }
-
-    void HandleUnknownMessage(TMessageId, TBlob, TActorContext::TPtr) {
-    }
-};
-
-// Sends `sequential` pings one after another, then `burst` pings at once
-class TPinger : public IBehaviorActor, public TBehavior<TPinger, TPong> {
-public:
-    TPinger(TActorId ponger, uint64_t sequential, uint64_t burst, std::vector<TPong>& replies)
-        : Ponger(ponger)
-        , Sequential(sequential)
-        , Burst(burst)
-        , Replies(replies)
-    {
-        Become(this);
-    }
-
-    void Receive(TPong&& reply, TBlob, TActorContext::TPtr ctx) {
-        Replies.push_back(reply);
-        const uint64_t seq = Replies.size();
-        if (seq < Sequential) {
-            ctx->Send<TPing>(Ponger, TPing{seq, seq * 3});
-        } else if (seq == Sequential) {
-            for (uint64_t i = 0; i < Burst; ++i) {
-                ctx->Send<TPing>(Ponger, TPing{seq + i, (seq + i) * 3});
-            }
-        }
-    }
-
-    void HandleUnknownMessage(TMessageId, TBlob, TActorContext::TPtr) {
-    }
-
-    TActorId Ponger;
-    uint64_t Sequential;
-    uint64_t Burst;
-    std::vector<TPong>& Replies;
-};
 
 // Two actor systems on the test thread: their nodes write on one I/O thread, their
 // inbound connections are read on another one, and ServeOutbound() starts the nodes
@@ -710,7 +290,7 @@ void test_threaded_inbound_actor_systems() {
         inbounds[i] = std::make_unique<TThreadedInbound<TPoller, TQueuedDelivery, TReader>>(
             inboundIo->Poller(), Listen(inboundIo->Poller(), TAddress{"127.0.0.1", ports[i]}), i + 1, *deliveries[i]);
     }
-    std::vector<TPong> replies;
+    TReplies replies;
     const auto ponger = second.RegisterWellKnown(1, std::make_unique<TPonger>());
     const auto pinger = first.Register(std::make_unique<TPinger>(ponger, sequential, burst, replies));
     first.ServeOutbound();
@@ -719,7 +299,7 @@ void test_threaded_inbound_actor_systems() {
     inboundIo->Start();
 
     first.Send<TPing>(pinger, ponger, TPing{0, 0});
-    const bool complete = Pump(loop, [&] { return replies.size() == sequential + burst; });
+    const bool complete = Pump(loop, [&] { return replies.Count.load() == sequential + burst; });
     nodesIo->Stop();
     inboundIo->Stop();
     nodesIo->Join();
@@ -737,75 +317,10 @@ void test_threaded_inbound_actor_systems() {
 
     ASSERT_TRUE(complete);
     for (uint64_t seq = 0; seq < sequential + burst; ++seq) {
-        ASSERT_EQ(replies[seq].Seq, seq);
-        ASSERT_EQ(replies[seq].Check, seq * 3);
+        ASSERT_EQ(replies.Items[seq].Seq, seq);
+        ASSERT_EQ(replies.Items[seq].Check, seq * 3);
     }
 }
-
-// Checks that every TMark comes after the TBulk of its Seq, which a TThreadedNode deferred
-// and the inbound deserialized; answers each TMark with a TPong
-class TBulkPonger : public IBehaviorActor, public TBehavior<TBulkPonger, TBulk, TMark> {
-public:
-    TBulkPonger(std::thread::id actorThread, std::string& error)
-        : ActorThread(actorThread)
-        , Error(error)
-    {
-        Become(this);
-    }
-
-    void Receive(TBulk&& bulk, TBlob blob, TActorContext::TPtr) {
-        if (blob.Type != TBlob::PointerType::Near || bulk.ReadOn == ActorThread) {
-            Fail("bulk " + std::to_string(bulk.Seq) + " was not deserialized on the I/O thread");
-        }
-        if (bulk.Seq != Bulks || bulk.Value != std::string(BulkSize(bulk.Seq), static_cast<char>('a' + bulk.Seq % 26))) {
-            Fail("bulk " + std::to_string(Bulks) + " differs");
-        }
-        ++Bulks;
-    }
-
-    void Receive(TMark&& mark, TBlob, TActorContext::TPtr ctx) {
-        if (mark.Seq + 1 != Bulks) {
-            Fail("mark " + std::to_string(mark.Seq) + " after " + std::to_string(Bulks) + " bulks");
-        }
-        ctx->Send<TPong>(ctx->Sender(), TPong{mark.Seq, mark.Seq * 3});
-    }
-
-    void HandleUnknownMessage(TMessageId, TBlob, TActorContext::TPtr) {
-    }
-
-    static size_t BulkSize(uint64_t seq) {
-        return seq % 16 == 15 ? 100 * 1024 + seq : seq % 300;
-    }
-
-private:
-    void Fail(const std::string& error) {
-        if (Error.empty()) {
-            Error = error;
-        }
-    }
-
-    std::thread::id ActorThread;
-    std::string& Error;
-    uint64_t Bulks = 0;
-};
-
-class TPongCollector : public IBehaviorActor, public TBehavior<TPongCollector, TPong> {
-public:
-    explicit TPongCollector(std::vector<TPong>& replies)
-        : Replies(replies)
-    {
-        Become(this);
-    }
-
-    void Receive(TPong&& reply, TBlob, TActorContext::TPtr) {
-        Replies.push_back(reply);
-    }
-
-    void HandleUnknownMessage(TMessageId, TBlob, TActorContext::TPtr) {
-    }
-
-    std::vector<TPong>& Replies;
-};
 
 // Two actor systems: one sends Near TBulk objects through TActorSystem::Send(blob), each
 // followed by a TMark framed at once. The node serializes the bulks on its I/O thread, the
@@ -842,24 +357,16 @@ void test_threaded_inbound_deferred_actor_systems() {
         inbounds[i] = std::make_unique<TThreadedInbound<TPoller, TQueuedDelivery, TReader>>(
             inboundIo->Poller(), Listen(inboundIo->Poller(), TAddress{"127.0.0.1", ports[i]}), i + 1, *deliveries[i], factory);
     }
-    std::string error;
-    std::vector<TPong> replies;
-    const auto ponger = second.RegisterWellKnown(1, std::make_unique<TBulkPonger>(std::this_thread::get_id(), error));
+    TFailure failure;
+    TReplies replies;
+    const auto ponger = second.RegisterWellKnown(1, std::make_unique<TBulkPonger>(std::this_thread::get_id(), failure));
     const auto collector = first.Register(std::make_unique<TPongCollector>(replies));
     first.ServeOutbound();
     second.ServeOutbound();
     nodesIo->Start();
     inboundIo->Start();
 
-    struct TAllocator {
-        void* Acquire(size_t size) {
-            return ::operator new(size);
-        }
-
-        void Release(void* ptr) {
-            ::operator delete(ptr);
-        }
-    } alloc;
+    TAllocator alloc;
     for (uint64_t seq = 0; seq < rounds; ++seq) {
         TBulk bulk{.Seq = seq, .Value = std::string(TBulkPonger::BulkSize(seq), static_cast<char>('a' + seq % 26))};
         first.Send(collector, ponger, TBulk::MessageId, SerializeNear<TBulk>(alloc, std::move(bulk)));
@@ -868,7 +375,7 @@ void test_threaded_inbound_deferred_actor_systems() {
             loop.Step();
         }
     }
-    const bool complete = Pump(loop, [&] { return replies.size() == rounds || !error.empty(); });
+    const bool complete = Pump(loop, [&] { return replies.Count.load() == rounds || failure.Failed; });
     nodesIo->Stop();
     inboundIo->Stop();
     nodesIo->Join();
@@ -883,10 +390,10 @@ void test_threaded_inbound_deferred_actor_systems() {
     nodesIo.reset();
     inboundIo.reset();
 
-    ASSERT_TRUE(error.empty()) << error;
+    ASSERT_FALSE(failure.Failed) << failure.Text;
     ASSERT_TRUE(complete);
     for (uint64_t seq = 0; seq < rounds; ++seq) {
-        ASSERT_EQ(replies[seq].Seq, seq);
+        ASSERT_EQ(replies.Items[seq].Seq, seq);
     }
 }
 
