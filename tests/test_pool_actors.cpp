@@ -877,6 +877,61 @@ void test_pool_register_well_known_on_a_loop_aborts() {
     }, "does not support RegisterWellKnown on a thread of the pool");
 }
 
+// Sends to itself and to `Peer` from a thread that its destructor joins, as qdbd's compute actor
+// joins its workers. The destructor lets the thread send more before the join.
+class TJoinsSender : public IActor {
+public:
+    TJoinsSender(TSystem& sys, const TActorId& peer)
+        : Sys(sys)
+        , Peer(peer)
+    { }
+
+    ~TJoinsSender() override {
+        if (!Sender.joinable()) {
+            return;
+        }
+        // These land while the system destroys the actor
+        const uint64_t from = Sent.load();
+        while (Sent.load() < from + 100) {
+            std::this_thread::yield();
+        }
+        Stop = true;
+        Sender.join();
+    }
+
+    void AfterRegister(TActorContext::TPtr ctx) override {
+        Sender = std::thread([this, self = ctx->Self()] {
+            while (!Stop.load()) {
+                Sys.Send(TActorId{}, self, TCount::MessageId, TBlob{});
+                Sys.Send(TActorId{}, Peer, TCount::MessageId, TBlob{});
+                Sent.fetch_add(1);
+                std::this_thread::yield();
+            }
+        });
+    }
+
+    void Receive(TMessageId, TBlob, TActorContext::TPtr) override { }
+
+    TSystem& Sys;
+    const TActorId& Peer;
+    std::atomic<bool> Stop = false;
+    std::atomic<uint64_t> Sent = 0;
+    std::thread Sender;
+};
+
+// The system is destroyed mid-run with an actor whose destructor joins a thread that sends to it and to
+// an actor registered after it, whose slot dies first: no mailbox may die before the last actor
+void test_pool_destroys_actors_before_mailboxes() {
+    std::atomic<uint64_t> count = 0;
+    TActorId peer;
+    TRunningPool running(2);
+    auto& sys = running.System;
+    sys.Register(std::make_unique<TJoinsSender>(sys, peer));
+    peer = sys.Register(std::make_unique<TCounter>(count));
+    running.Pool.Start();
+    ASSERT_TRUE(WaitFor([&] { return count.load() > 100; }));
+}
+
 void test_pool_rejects_bad_size() {
     TPool empty(0);
     ASSERT_THROW(TSystem{empty}, std::invalid_argument);
@@ -928,6 +983,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(unit_test, test_pool_register_well_known);
     ADD_TEST(unit_test, test_pool_reregister_well_known_under_mail);
     ADD_TEST(unit_test, test_pool_register_well_known_on_a_loop_aborts);
+    ADD_TEST(unit_test, test_pool_destroys_actors_before_mailboxes);
     ADD_TEST(unit_test, test_pool_rejects_bad_size);
 #endif
 
