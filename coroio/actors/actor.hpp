@@ -1,6 +1,8 @@
 #pragma once
 
 #include <assert.h>
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <new>
 #include <coroio/arena.hpp>
@@ -709,7 +711,18 @@ template<typename T>
 class TAskState
 {
 public:
-    THandle Handle = nullptr;
+    // Of Waiter: no asker suspended and no reply yet, or the reply came; otherwise the asker's frame.
+    // Unscoped: the word holds a state or an address, and compares and stores need no casts.
+    enum EWaiter : uintptr_t {
+        Waiting = 0,
+        Answered = 1,
+    };
+
+    // The reply may come on another thread before the asker suspends: of the two, the one that
+    // comes second goes on, the asker without suspending or the reply by resuming the asker
+    std::atomic<uintptr_t> Waiter = Waiting;
+    // The runtime that Ask was called on: the asker resumes on its loop
+    IActorRuntime* ResumeOn = nullptr;
     TMessageId MessageId = 0;
     TBlob Blob;
 };
@@ -812,6 +825,10 @@ public:
      * self-destructs via `TPoison`. Must be `co_await`-ed inside
      * `ICoroActor::CoReceive` or an async `TBehavior::Receive`.
      *
+     * The awaiting coroutine resumes on the loop of this runtime, for a handler the loop it
+     * runs on. A coroutine that awaits it on another thread moves to that loop, so it must
+     * have been started lazily (see `TLoopThread::Post`).
+     *
      * @tparam T         Expected reply message type.
      * @tparam TQuestion Request message type.
      * @param recepient  Actor to send the question to.
@@ -835,8 +852,11 @@ public:
                 return false;
             }
 
-            void await_suspend(THandle h) {
-                State->Handle = h;
+            bool await_suspend(THandle h) {
+                uintptr_t waiting = TAskState<T>::Waiting;
+                // Fails if the reply has come: the asker goes on without suspending
+                return State->Waiter.compare_exchange_strong(waiting, reinterpret_cast<uintptr_t>(h.address()),
+                    std::memory_order_acq_rel, std::memory_order_acquire);
             }
 
             T await_resume() {
@@ -852,6 +872,7 @@ public:
         };
 
         auto state = std::make_shared<TAskState<T>>();
+        state->ResumeOn = this;
         auto askActor = std::make_unique<TAsk<T>>(state);
         auto actorId = Register(std::move(askActor));
         Send(actorId, recepient, TQuestion::MessageId, SerializeNear<TQuestion>(PodAllocator, std::forward<TQuestion>(message)));
@@ -916,6 +937,8 @@ private:
     virtual IOutputStream* RemoteStream(TActorId recipient) = 0;
     /// A `LocalMessage` type was sent to a remote `recipient`.
     virtual void DropLocalMessage(TActorId recipient) = 0;
+    /// Resumes `handle`, which suspended on the loop of this runtime, on that loop. Any thread.
+    virtual void Resume(THandle handle) = 0;
 
     // TODO: rewrite
     struct TPodAllocator {
@@ -935,13 +958,22 @@ private:
     TPodAllocator PodAllocator;
 
     friend class TActorContext;
+    template<typename T>
+    friend class TAsk;
 };
 
 template<typename T>
 void TAsk<T>::Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx) {
+    // A second reply is dropped: the asker may be reading the first. Only this actor writes Answered.
+    if (State->Waiter.load(std::memory_order_relaxed) == TAskState<T>::Answered) {
+        return;
+    }
     State->MessageId = messageId;
     State->Blob = std::move(blob);
-    State->Handle.resume();
+    const uintptr_t waiter = State->Waiter.exchange(TAskState<T>::Answered, std::memory_order_acq_rel);
+    if (waiter != TAskState<T>::Waiting) {
+        State->ResumeOn->Resume(THandle::from_address(reinterpret_cast<void*>(waiter)));
+    }
     ctx->Send<TPoison>(ctx->Self());
 }
 

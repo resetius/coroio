@@ -158,8 +158,11 @@ public:
      * stopped loop, and its owner destroys it after `Join()`. The TLoopThread does not
      * destroy it, because the frame may belong to a `TFuture` that will. A detached
      * coroutine has no owner and leaks then, so it must have run before `Stop()`.
-     * With g++ 15 an eagerly started coroutine must not post itself from its first
-     * suspension: its ramp still writes the frame after that `await_suspend` returns.
+     *
+     * A coroutine that another thread may resume from its first suspension must be started
+     * lazily: with g++ >= 15.2 the ramp decrements a non-atomic frame refcount after that
+     * `await_suspend` returns, and a lost update leaks the frame. This holds for any hand-off
+     * to another thread, not only for `Post`.
      */
     void Post(std::coroutine_handle<> handle) {
         Inbox_.Push(TWork(handle));

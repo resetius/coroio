@@ -13,11 +13,15 @@
 #include <bit>
 #include <cstdlib>
 #include <exception>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <queue>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -35,12 +39,17 @@ namespace NActors {
  * Messages of one sender arrive in the order it sent them, and causal order holds:
  * if A sends m1 to C and then m2 to B, and B on m2 sends m3 to C, C gets m1 before m3.
  *
- * Supported so far: local actors with synchronous handlers. A handler that suspends
- * (`Sleep`, `Ask`, a wait for I/O), `Schedule`, `Cancel` and a send to another node
- * abort the process with a message. A notifier from `CreateNotifier` and a socket owned by
- * an actor must not outlive its handler yet: the actor may be destroyed on another loop.
- * Nor may a handler start a coroutine of its own (`TVoidTask`, a stored `TFuture`): it would
- * run beside the next handler, and an `Ask` in it would return `ctx` to another loop's arena.
+ * A handler may suspend (`Sleep`, `Ask`, a wait for I/O of its loop). It keeps its actor
+ * until it finishes, as on `TActorSystem`: the next message waits. It wakes on the loop
+ * where it slept, so it stays on one loop: a timer or socket of that loop wakes it, and the
+ * reply to its `Ask` is posted there. `Schedule` sets its timer on the loop whose runtime it
+ * is called on, for a handler its own loop; `Cancel` works from any thread, and does not take
+ * back a message whose timer has fired.
+ *
+ * Not supported yet: a send to another node aborts the process with a message. A notifier
+ * from `CreateNotifier` and a socket owned by an actor must not outlive its handler: the
+ * actor may be destroyed on another loop. Nor may a handler start a coroutine of its own
+ * (`TVoidTask`, a stored `TFuture`): it would run beside the next handler of its actor.
  *
  * @code
  * TLoopPool<TDefaultPoller> pool(4);
@@ -48,6 +57,8 @@ namespace NActors {
  * auto id = sys.Register(std::make_unique<MyActor>());
  * sys.Send<StartMsg>(id, id);
  * pool.Start();
+ * // On the thread of loop 0, as an HTTP handler that runs there:
+ * auto reply = co_await sys.Home().Ask<Reply>(id, Question{});
  * ...
  * pool.Stop();
  * pool.Join();
@@ -62,13 +73,15 @@ public:
     /**
      * @brief Creates the runtime of every loop of `pool`. Call before `pool.Start()`.
      *
-     * Destroy the system after `pool.Stop()` and `pool.Join()`, or before `pool.Start()`:
-     * it destroys the coroutines it left on the pollers of the pool.
+     * Destroy the system after `pool.Stop()` and `pool.Join()`, or before `pool.Start()` if
+     * the pool is not started afterwards: it destroys the coroutines it left on the pollers of the
+     * pool, and a `Schedule` from outside the loops leaves a task in the pool that refers to it.
      *
      * @throws std::invalid_argument if the pool has no loops or more than 64.
      */
     explicit TPoolActorSystem(TLoopPool<TPoller>& pool, TNodeId nodeId = 1)
         : NodeId_(nodeId)
+        , Pool_(pool)
     {
         const size_t size = pool.Size();
         if (size == 0 || size > MaxLoops) {
@@ -117,6 +130,17 @@ public:
         return Alive_.load(std::memory_order_acquire);
     }
 
+    /**
+     * @brief The runtime of loop 0, for code that is not a handler.
+     *
+     * `Register`, `Send`, `Schedule` and `Cancel` through it work from any thread. `Ask`
+     * resumes the asker on loop 0, and `Sleep` and `CreateNotifier` use the poller of loop 0:
+     * call them on the thread of loop 0, as a server whose sockets are on loop 0 does.
+     */
+    IActorRuntime& Home() {
+        return *Loops_[0];
+    }
+
 private:
     static constexpr size_t MaxLoops = 64;
     // Messages one run of an actor takes before it goes to the tail of the queue
@@ -149,6 +173,9 @@ private:
         std::atomic<TGrowMailbox<TEnvelope>*> Mailbox = nullptr;
         // The holder of the token only
         IActor::TPtr Actor;
+        // The handler that suspended, and what runs after it; it holds the token till then.
+        // After Actor: it is destroyed first, as its frame may still refer to the actor.
+        TFuture<void> Handler;
         bool Started = false;
     };
 
@@ -169,18 +196,28 @@ private:
         std::abort();
     }
 
-    [[noreturn]] static void Fail(const char* what) {
-        std::cerr << "TPoolActorSystem: a loop failed: " << what << "\n";
+    // Logs the exception that is being handled
+    static void Report(const char* where) {
+        try {
+            throw;
+        } catch (const std::exception& ex) {
+            std::cerr << "TPoolActorSystem: " << where << " threw: " << ex.what() << "\n";
+        } catch (...) {
+            std::cerr << "TPoolActorSystem: " << where << " threw\n";
+        }
+    }
+
+    // An exception of the loop's own work, not of a handler: see Work
+    [[noreturn]] static void Fail() {
+        Report("a loop");
         std::abort();
     }
 
     static void Guarded(const char* where, auto&& call) {
         try {
             call();
-        } catch (const std::exception& ex) {
-            std::cerr << "TPoolActorSystem: " << where << " threw: " << ex.what() << "\n";
         } catch (...) {
-            std::cerr << "TPoolActorSystem: " << where << " threw\n";
+            Report(where);
         }
     }
 
@@ -244,6 +281,34 @@ private:
         FreeIds_.push_back(id);
     }
 
+    // A message of Schedule, until its timer fires or Cancel takes it
+    struct TTimer {
+        TActorId Sender;
+        TActorId Recipient;
+        TMessageId MessageId;
+        TBlob Blob;
+    };
+
+    unsigned AddTimer(TTimer timer) {
+        std::lock_guard guard(TimerLock_);
+        // Not 0, the id of an empty TEvent
+        do {
+            ++LastTimerId_;
+        } while (LastTimerId_ == 0 || Timers_.contains(LastTimerId_));
+        Timers_.emplace(LastTimerId_, std::move(timer));
+        return LastTimerId_;
+    }
+
+    // The timer fires or is cancelled by taking it: the first to take it wins
+    std::optional<TTimer> TakeTimer(unsigned id) {
+        std::lock_guard guard(TimerLock_);
+        auto node = Timers_.extract(id);
+        if (!node) {
+            return std::nullopt;
+        }
+        return std::move(node.mapped());
+    }
+
     // Wakes loop `index` if it sleeps. Pairs with the park of TLoopRuntime::Work: both sides
     // change IdleMask_ with a read-modify-write, so one of them sees the other.
     void Wake(uint16_t index) {
@@ -275,6 +340,7 @@ private:
             , Index_(index)
             , Notifier_(poller)
             , Random_(0x9E3779B97F4A7C15ull * (index + 1))
+            , Timer_(FireTimers())
             , Worker_(Work())
         { }
 
@@ -300,12 +366,19 @@ private:
         }
 
         using IActorRuntime::Schedule;
-        TEvent Schedule(TTime, TActorId, TActorId, TMessageId, TBlob) override {
-            Unsupported("Schedule");
+        TEvent Schedule(TTime when, TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob) override {
+            const unsigned id = System_.AddTimer({sender, recipient, messageId, std::move(blob)});
+            if (RunsHere()) {
+                Arm(when, id);
+            } else {
+                // The timers of a loop change on its own thread
+                System_.Pool_.Submit(Index_, ArmLater(this, when, id));
+            }
+            return {id, when};
         }
 
-        void Cancel(TEvent) override {
-            Unsupported("Cancel");
+        void Cancel(TEvent event) override {
+            System_.TakeTimer(event.first);
         }
 
         TActorId Register(IActor::TPtr actor) override {
@@ -315,15 +388,80 @@ private:
             slot->LastLoop.store(Index_, std::memory_order_relaxed);
             System_.Alive_.fetch_add(1, std::memory_order_relaxed);
             const TActorId actorId{NodeId_, id, slot->Cookie.load(std::memory_order_relaxed)};
-            // The first run calls AfterRegister. Through the inbox, so no loop runs the actor before
-            // a handler that registers it returns: a suspending handler aborts first, see AddPendingFuture.
+            // The first run calls AfterRegister. Through the inbox: no loop runs the actor before a
+            // handler that registers it is back, as on TActorSystem, where it runs after that handler.
             PushInbox(id);
             return actorId;
         }
 
     private:
-        void AddPendingFuture(TLocalActorId, TFuture<void>&&) override {
-            Unsupported("handlers that suspend (Sleep, Ask, a wait for I/O)");
+        // The handler that Run runs on this loop has suspended: its actor keeps the token, and the
+        // next message waits until the handler finishes, see Continue
+        void AddPendingFuture(TLocalActorId id, TFuture<void>&& future) override {
+            auto& handler = System_.Slot(id).Handler;
+            assert(!handler.raw() && "an actor has one suspended handler at a time");
+            handler = Continue(id, std::move(future));
+        }
+
+        // A handler wakes where it slept (see Resume), so this runs on its loop too
+        TFuture<void> Continue(TLocalActorId id, TFuture<void> handler) {
+            try {
+                co_await handler;
+            } catch (...) {
+                Report("Receive");
+            }
+            // Its frame frees its context into the arena of this loop: on this thread
+            handler = {};
+            // Not to a queue that other loops steal from: the next run destroys this frame, so it
+            // must not start before this coroutine has finished
+            try {
+                PushInbox(id);
+            } catch (...) {
+                Fail();
+            }
+        }
+
+        void Resume(THandle handle) override {
+            if (RunsHere()) {
+                // A handler of this loop answers: the asker has suspended here, its stack is gone
+                handle.resume();
+            } else {
+                System_.Pool_.Post(Index_, handle);
+            }
+        }
+
+        // Puts timer `id` in the queue of this loop. On its thread.
+        void Arm(TTime when, unsigned id) {
+            Due_.emplace(when, id);
+            Poller->AddTimer(when, Timer_.raw());
+        }
+
+        static TFuture<void, TLazyDetachedPolicy> ArmLater(TLoopRuntime* self, TTime when, unsigned id) {
+            try {
+                self->Arm(when, id);
+            } catch (...) {
+                Fail();
+            }
+            co_return;
+        }
+
+        // Resumed by the poller of this loop when a timer of Arm is due
+        TFuture<void> FireTimers() {
+            while (true) {
+                co_await std::suspend_always{};
+                try {
+                    const auto now = TClock::now();
+                    while (!Due_.empty() && Due_.top().first <= now) {
+                        const unsigned id = Due_.top().second;
+                        Due_.pop();
+                        if (auto timer = System_.TakeTimer(id)) {
+                            Send(timer->Sender, timer->Recipient, timer->MessageId, std::move(timer->Blob));
+                        }
+                    }
+                } catch (...) {
+                    Fail();
+                }
+            }
         }
 
         IOutputStream* RemoteStream(TActorId) override {
@@ -425,6 +563,8 @@ private:
         // Runs the actor of `id`, whose token this thread holds
         void Run(TLocalActorId id, TSlot& slot) {
             slot.LastLoop.store(Index_, std::memory_order_relaxed);
+            // What ran after the last handler that suspended has finished, see Continue
+            slot.Handler = {};
             auto* mailbox = slot.Mailbox.load(std::memory_order_relaxed);
             const TCookie cookie = slot.Cookie.load(std::memory_order_relaxed);
             const TActorId self{NodeId_, id, cookie};
@@ -433,6 +573,10 @@ private:
                 Guarded("AfterRegister", [&] {
                     slot.Actor->AfterRegister(MakeContext(self, self));
                 });
+                if (slot.Handler.raw()) {
+                    // It committed a handler that suspended: the messages wait for it, as on TActorSystem
+                    return;
+                }
             }
             // A message pushed from now on is popped below, or sets Mail and fails the release
             slot.State.fetch_and(~Mail, std::memory_order_acq_rel);
@@ -455,6 +599,10 @@ private:
                 Guarded("Receive", [&] {
                     slot.Actor->Receive(envelope->MessageId, std::move(envelope->Blob), MakeContext(envelope->Sender, self));
                 });
+                if (slot.Handler.raw()) {
+                    // It suspended: the token stays with it
+                    return;
+                }
             }
             // The budget is spent: to the tail, with the token
             PushLocal(id);
@@ -525,10 +673,8 @@ private:
                     co_await Notifier_.Wait();
                     System_.IdleMask_.fetch_and(~bit, std::memory_order_acq_rel);
                 }
-            } catch (const std::exception& ex) {
-                Fail(ex.what());
             } catch (...) {
-                Fail("an exception that is not std::exception");
+                Fail();
             }
         }
 
@@ -542,6 +688,9 @@ private:
         TLocalActorId Lifo_ = 0;
         uint32_t LifoRuns_ = 0;
         uint64_t Random_;
+        // The timers of Arm, earliest first
+        std::priority_queue<std::pair<TTime, unsigned>, std::vector<std::pair<TTime, unsigned>>, std::greater<>> Due_;
+        TFuture<void> Timer_;
         // Last: it starts in the constructor and is destroyed first
         TFuture<void> Worker_;
 
@@ -549,6 +698,7 @@ private:
     };
 
     const TNodeId NodeId_;
+    TLoopPool<TPoller>& Pool_;
     std::vector<std::unique_ptr<TLoopRuntime>> Loops_;
     // Read by every send, so next to the fields that are only read, not to those written below
     std::atomic<TChunk*> Chunks_[ChunkCount] = {};
@@ -558,6 +708,9 @@ private:
     std::atomic<uint64_t> NextId_ = 1;
     std::mutex FreeLock_;
     std::vector<TLocalActorId> FreeIds_;
+    std::mutex TimerLock_;
+    std::unordered_map<unsigned, TTimer> Timers_;
+    unsigned LastTimerId_ = 0;
 };
 
 } // namespace NActors

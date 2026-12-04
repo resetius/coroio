@@ -3,10 +3,12 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <coroio/all.hpp>
@@ -387,61 +389,429 @@ void RunOnPool(std::function<void(TActorContext::TPtr&)> use) {
     std::this_thread::sleep_for(std::chrono::seconds(10));
 }
 
-class TSleepy : public ICoroActor {
-public:
-    TFuture<void> CoReceive(TMessageId, TBlob, TActorContext::TPtr ctx) override {
-        co_await ctx->Sleep(std::chrono::milliseconds(1));
-    }
-};
-
-class TAsking : public IBehaviorActor, public TBehavior<TAsking, TWhat> {
-public:
-    explicit TAsking(TActorId& self)
-        : Self(self)
-    {
-        Become(this);
-    }
-
-    TFuture<void> Receive(TWhat&&, TBlob, TActorContext::TPtr ctx) {
-        // Asks itself: the reply cannot run before this handler is back
-        co_await ctx->Ask<TWhat>(Self, TWhat{});
-    }
-
-    void HandleUnknownMessage(TMessageId, TBlob, TActorContext::TPtr) { }
-
-    TActorId& Self;
-};
-
 // What the pool does not support yet stops the process with a message
 void test_pool_unsupported_features_abort() {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_DEATH(RunOnPool([](auto& ctx) {
-        ctx->template Schedule<TWhat>(TClock::now(), ctx->Self(), ctx->Self());
-    }), "does not support Schedule");
-    EXPECT_DEATH(RunOnPool([](auto& ctx) {
-        ctx->Cancel({1, TClock::now()});
-    }), "does not support Cancel");
     EXPECT_DEATH(RunOnPool([](auto& ctx) {
         ctx->template Send<TWhat>(TActorId{2, 200, 1});
     }), "does not support actors on other nodes");
     EXPECT_DEATH(RunOnPool([](auto& ctx) {
         ctx->Send(TActorId{2, 200, 1}, TWhat::MessageId, TBlob{});
     }), "does not support actors on other nodes");
-    EXPECT_DEATH({
-        TRunningPool running(2);
-        const auto id = running.System.Register(std::make_unique<TSleepy>());
-        running.System.Send<TWhat>(id, id);
+}
+
+// The long tests run a tenth of their size where the code is slower: sanitizers, no optimization
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__) || !defined(NDEBUG)
+constexpr uint32_t SizeDivisor = 10;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+constexpr uint32_t SizeDivisor = 10;
+#else
+constexpr uint32_t SizeDivisor = 1;
+#endif
+#else
+constexpr uint32_t SizeDivisor = 1;
+#endif
+
+// A message of TNapper. Its blob dies with the frame of the handler, which must happen on the
+// handler's loop (its context goes back to that loop's arena): the deleter checks the thread.
+struct TNap {
+    TCount Count;
+    std::atomic<std::thread::id> Handler;
+    std::atomic<int>* Faults = nullptr;
+};
+
+TBlob NapBlob(uint32_t sender, uint32_t seq, std::atomic<int>& faults) {
+    auto* nap = new TNap;
+    nap->Count = TCount{sender, seq};
+    nap->Faults = &faults;
+    return TBlob{TBlob::TRawPtr(nap, TBlobDeleter([](void* ptr) {
+        auto* nap = static_cast<TNap*>(ptr);
+        if (nap->Handler.load() != std::this_thread::get_id()) {
+            nap->Faults->fetch_add(1);
+        }
+        delete nap;
+    })), sizeof(TNap), TBlob::PointerType::Near};
+}
+
+// Sleeps `Sleeps` times for 0 ns per message. Checks that each handler wakes on the thread it
+// slept on, that no two handlers of the actor overlap, and the order of each sender's messages.
+class TNapper : public ICoroActor {
+public:
+    TNapper(uint32_t sleeps, uint32_t senders, std::atomic<uint64_t>& done, std::atomic<int>& faults)
+        : Sleeps(sleeps)
+        , Next(senders)
+        , Done(done)
+        , Faults(faults)
+    { }
+
+    TFuture<void> CoReceive(TMessageId, TBlob blob, TActorContext::TPtr ctx) override {
+        if (Inside.exchange(true)) {
+            Faults.fetch_add(1);
+        }
+        auto* nap = static_cast<TNap*>(blob.Data.get());
+        nap->Handler.store(std::this_thread::get_id());
+        const auto message = nap->Count;
+        if (Next[message.Sender]++ != message.Seq) {
+            Faults.fetch_add(1);
+        }
+        for (uint32_t i = 0; i < Sleeps; ++i) {
+            const auto thread = std::this_thread::get_id();
+            co_await ctx->Sleep(std::chrono::nanoseconds(0));
+            if (std::this_thread::get_id() != thread) {
+                Faults.fetch_add(1);
+            }
+        }
+        Inside.store(false);
+        Done.fetch_add(1, std::memory_order_release);
+    }
+
+    uint32_t Sleeps;
+    // Plain: the handlers of one actor run one at a time, and TSan sees whether they are ordered
+    std::vector<uint32_t> Next;
+    std::atomic<bool> Inside = false;
+    std::atomic<uint64_t>& Done;
+    std::atomic<int>& Faults;
+};
+
+// 10^6 sleeps of 0 ns in handlers of 8 actors on 4 loops, with messages sent by 4 threads while
+// the handlers are parked: each handler wakes where it slept and keeps its actor till it ends
+void test_pool_sleep_zero() {
+    constexpr uint32_t actors = 8;
+    constexpr uint32_t senders = 4;
+    constexpr uint32_t sleeps = 10;
+    const uint32_t perSender = 12500 / senders / SizeDivisor;
+    std::atomic<uint64_t> done = 0;
+    std::atomic<int> faults = 0;
+    {
+        TRunningPool running(4);
+        auto& sys = running.System;
+        std::vector<TActorId> nappers;
+        for (uint32_t a = 0; a < actors; ++a) {
+            nappers.push_back(sys.Register(std::make_unique<TNapper>(sleeps, senders, done, faults)));
+        }
         running.Pool.Start();
-        std::this_thread::sleep_for(std::chrono::seconds(10));
-    }, "does not support handlers that suspend");
-    EXPECT_DEATH({
-        TRunningPool running(2);
-        TActorId self;
-        self = running.System.Register(std::make_unique<TAsking>(self));
-        running.System.Send<TWhat>(self, self);
+        std::vector<std::thread> threads;
+        for (uint32_t t = 0; t < senders; ++t) {
+            threads.emplace_back([&, t] {
+                for (uint32_t i = 0; i < perSender; ++i) {
+                    for (auto napper : nappers) {
+                        sys.Send(TActorId{}, napper, TCount::MessageId, NapBlob(t, i, faults));
+                    }
+                }
+            });
+        }
+        for (auto& thread : threads) {
+            thread.join();
+        }
+        ASSERT_TRUE(WaitFor([&] { return done.load(std::memory_order_acquire) == actors * senders * perSender; }, std::chrono::seconds(60)));
+    }
+    ASSERT_EQ(faults.load(), 0);
+}
+
+struct TQuery {
+    static constexpr TMessageId MessageId = 503;
+    uint64_t Value = 0;
+};
+
+struct TReply {
+    static constexpr TMessageId MessageId = 504;
+    uint64_t Value = 0;
+};
+
+// Answers at once
+class TEcho : public IActor {
+public:
+    void Receive(TMessageId, TBlob blob, TActorContext::TPtr ctx) override {
+        ctx->Send<TReply>(ctx->Sender(), DeserializeNear<TQuery>(blob).Value + 1);
+    }
+};
+
+// Asks an echo `Asks` times in one handler; every 16th ask follows a sleep, so the handler asks
+// from a resume by the timers, outside a pass of its loop
+class TAsker : public ICoroActor {
+public:
+    TAsker(TActorId echo, uint64_t asks, std::atomic<int>& done, std::atomic<int>& faults)
+        : Echo(echo)
+        , Asks(asks)
+        , Done(done)
+        , Faults(faults)
+    { }
+
+    TFuture<void> CoReceive(TMessageId, TBlob, TActorContext::TPtr ctx) override {
+        for (uint64_t i = 0; i < Asks; ++i) {
+            if (i % 16 == 0) {
+                co_await ctx->Sleep(std::chrono::nanoseconds(0));
+            }
+            const auto thread = std::this_thread::get_id();
+            const auto reply = co_await ctx->Ask<TReply>(Echo, TQuery{i});
+            if (reply.Value != i + 1 || std::this_thread::get_id() != thread) {
+                Faults.fetch_add(1);
+            }
+        }
+        Done.fetch_add(1, std::memory_order_release);
+    }
+
+    TActorId Echo;
+    uint64_t Asks;
+    std::atomic<int>& Done;
+    std::atomic<int>& Faults;
+};
+
+// 10^6 asks of echoes that answer at once, by 8 askers on 4 loops: the one-shot actor of an ask
+// runs on the asker's loop or on another one, and the asker wakes on its own loop either way
+void test_pool_instant_ask() {
+    constexpr int askers = 8;
+    constexpr int echoes = 4;
+    const uint64_t asks = 125000 / SizeDivisor;
+    std::atomic<int> done = 0;
+    std::atomic<int> faults = 0;
+    {
+        TRunningPool running(4);
+        auto& sys = running.System;
+        std::vector<TActorId> echoIds;
+        for (int e = 0; e < echoes; ++e) {
+            echoIds.push_back(sys.Register(std::make_unique<TEcho>()));
+        }
+        for (int a = 0; a < askers; ++a) {
+            const auto asker = sys.Register(std::make_unique<TAsker>(echoIds[a % echoes], asks, done, faults));
+            sys.Send<TCount>(asker, asker);
+        }
         running.Pool.Start();
-        std::this_thread::sleep_for(std::chrono::seconds(10));
-    }, "does not support handlers that suspend");
+        ASSERT_TRUE(WaitFor([&] { return done.load(std::memory_order_acquire) == askers; }, std::chrono::seconds(60)));
+        // The one-shot actors are gone
+        ASSERT_TRUE(WaitFor([&] { return sys.ActorsSize() == echoes + askers; }));
+    }
+    ASSERT_EQ(faults.load(), 0);
+}
+
+// Counts destroyed frames: a coroutine destroys the copy of its parameter with its frame
+struct TFrameCount {
+    explicit TFrameCount(std::atomic<int>& count)
+        : Count(&count)
+    { }
+
+    TFrameCount(TFrameCount&& other) noexcept
+        : Count(std::exchange(other.Count, nullptr))
+    { }
+
+    ~TFrameCount() {
+        if (Count) {
+            Count->fetch_add(1);
+        }
+    }
+
+    std::atomic<int>* Count;
+};
+
+// Its first co_await is an Ask through loop 0 from another thread: it moves to loop 0 there. So it
+// starts lazily: with g++ 15 an eager one races its ramp on the frame (a TSan report, lost frames).
+TFuture<void, TLazyDetachedPolicy> AskFromOutside(IActorRuntime& home, TActorId echo, uint64_t value,
+    std::atomic<std::thread::id>& loop0, std::atomic<int>& faults, TFrameCount)
+{
+    const auto caller = std::this_thread::get_id();
+    const auto reply = co_await home.Ask<TReply>(echo, TQuery{value});
+    // On loop 0, or here if the reply came before the asker suspended
+    const auto thread = std::this_thread::get_id();
+    if (reply.Value != value + 1 || (thread != loop0.load() && thread != caller)) {
+        faults.fetch_add(1);
+    }
+}
+
+// Coroutines of a thread outside the pool ask through Home() and go on on loop 0
+void test_pool_external_ask() {
+    const int asks = 100000 / SizeDivisor;
+    std::atomic<std::thread::id> loop0;
+    std::atomic<int> faults = 0;
+    std::atomic<int> frames = 0;
+    {
+        TRunningPool running(4);
+        auto& sys = running.System;
+        const auto echo = sys.Register(std::make_unique<TEcho>());
+        running.Pool.Submit(0, [](std::atomic<std::thread::id>& loop0) -> TFuture<void, TLazyDetachedPolicy> {
+            loop0.store(std::this_thread::get_id());
+            co_return;
+        }(loop0));
+        running.Pool.Start();
+        ASSERT_TRUE(WaitFor([&] { return loop0.load() != std::thread::id(); }));
+        for (int i = 0; i < asks; ++i) {
+            AskFromOutside(sys.Home(), echo, i, loop0, faults, TFrameCount(frames)).Start(nullptr);
+        }
+        ASSERT_TRUE(WaitFor([&] { return frames.load() == asks; }));
+        ASSERT_TRUE(WaitFor([&] { return sys.ActorsSize() == 1; }));
+    }
+    ASSERT_EQ(faults.load(), 0);
+}
+
+// As the HTTP router of qdbd: Ask, other work, then co_await. A reply that came first is
+// taken without a suspension, on the asker's thread.
+void test_pool_ask_answered_before_await() {
+    constexpr int asks = 1000;
+    std::atomic<int> faults = 0;
+    std::atomic<int> frames = 0;
+    {
+        TRunningPool running(4);
+        auto& sys = running.System;
+        const auto echo = sys.Register(std::make_unique<TEcho>());
+        running.Pool.Start();
+        [](TSystem& sys, TActorId echo, std::atomic<int>& faults, TFrameCount) -> TFuture<void, TLazyDetachedPolicy> {
+            const auto caller = std::this_thread::get_id();
+            for (int i = 0; i < asks; ++i) {
+                auto reply = sys.Home().Ask<TReply>(echo, TQuery{uint64_t(i)});
+                // The one-shot actor is gone once it has answered
+                while (sys.ActorsSize() != 1) {
+                    std::this_thread::yield();
+                }
+                if ((co_await reply).Value != uint64_t(i) + 1 || std::this_thread::get_id() != caller) {
+                    faults.fetch_add(1);
+                }
+            }
+        }(sys, echo, faults, TFrameCount(frames)).Start(nullptr);
+        // It never suspended: it is done
+        ASSERT_EQ(frames.load(), 1);
+    }
+    ASSERT_EQ(faults.load(), 0);
+}
+
+struct TTicket {
+    static constexpr TMessageId MessageId = 505;
+    uint32_t Id = 0;
+};
+
+// Counts the tickets it gets, by id
+class TTicketBox : public IActor {
+public:
+    explicit TTicketBox(std::vector<std::atomic<int>>& got)
+        : Got(got)
+    { }
+
+    void Receive(TMessageId, TBlob blob, TActorContext::TPtr) override {
+        Got[DeserializeNear<TTicket>(blob).Id].fetch_add(1);
+    }
+
+    std::vector<std::atomic<int>>& Got;
+};
+
+struct TArm {
+    static constexpr TMessageId MessageId = 506;
+    uint32_t Id = 0;
+    uint32_t DelayUs = 0;
+};
+
+// Schedules a ticket for the box and publishes its event. For odd ids it sleeps first, so it
+// schedules from a resume by the timers, outside a pass of its loop.
+class TTicketScheduler : public ICoroActor {
+public:
+    TTicketScheduler(TActorId box, std::vector<NActors::TEvent>& events, std::vector<std::atomic<bool>>& ready)
+        : Box(box)
+        , Events(events)
+        , Ready(ready)
+    { }
+
+    TFuture<void> CoReceive(TMessageId, TBlob blob, TActorContext::TPtr ctx) override {
+        const auto arm = DeserializeNear<TArm>(blob);
+        if (arm.Id % 2) {
+            co_await ctx->Sleep(std::chrono::nanoseconds(0));
+        }
+        Events[arm.Id] = ctx->Schedule<TTicket>(TClock::now() + std::chrono::microseconds(arm.DelayUs), Box, Box, arm.Id);
+        Ready[arm.Id].store(true, std::memory_order_release);
+    }
+
+    TActorId Box;
+    std::vector<NActors::TEvent>& Events;
+    std::vector<std::atomic<bool>>& Ready;
+};
+
+// Cancel from another thread at about the time the timer fires: a ticket arrives at most once.
+// Tickets cancelled long before their time never arrive, and tickets not cancelled all arrive.
+void test_pool_cancel_races_fire() {
+    const uint32_t raced = 20000 / SizeDivisor;
+    constexpr uint32_t kept = 1000;
+    constexpr uint32_t early = 1000;
+    std::vector<std::atomic<int>> got(raced + kept + early);
+    std::vector<NActors::TEvent> events(raced);
+    std::vector<std::atomic<bool>> ready(raced);
+    {
+        TRunningPool running(4);
+        auto& sys = running.System;
+        auto& home = sys.Home();
+        const auto box = sys.Register(std::make_unique<TTicketBox>(got));
+        const auto scheduler = sys.Register(std::make_unique<TTicketScheduler>(box, events, ready));
+        running.Pool.Start();
+        for (uint32_t i = raced; i < raced + kept; ++i) {
+            home.Schedule<TTicket>(TClock::now() + std::chrono::milliseconds(1), box, box, i);
+        }
+        for (uint32_t i = raced + kept; i < raced + kept + early; ++i) {
+            home.Cancel(home.Schedule<TTicket>(TClock::now() + std::chrono::milliseconds(100), box, box, i));
+        }
+        for (uint32_t i = 0; i < raced; ++i) {
+            sys.Send<TArm>(TActorId{}, scheduler, i, i % 64);
+            while (!ready[i].load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            // From before the timer is due to well after it has fired
+            const auto cancelAt = events[i].second + std::chrono::microseconds(int(i % 97) - 16);
+            while (TClock::now() < cancelAt) {
+            }
+            home.Cancel(events[i]);
+        }
+        ASSERT_TRUE(WaitFor([&] {
+            for (uint32_t i = raced; i < raced + kept; ++i) {
+                if (got[i].load() == 0) {
+                    return false;
+                }
+            }
+            return true;
+        }));
+        // Past the time of the tickets cancelled early
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
+    uint32_t arrived = 0;
+    for (uint32_t i = 0; i < raced; ++i) {
+        ASSERT_LE(got[i].load(), 1) << i;
+        arrived += got[i].load();
+    }
+    for (uint32_t i = raced; i < raced + kept; ++i) {
+        ASSERT_EQ(got[i].load(), 1) << i;
+    }
+    for (uint32_t i = raced + kept; i < raced + kept + early; ++i) {
+        ASSERT_EQ(got[i].load(), 0) << i;
+    }
+    std::cerr << "raced tickets that arrived: " << arrived << " of " << raced << "\n";
+}
+
+// Throws after its sleep on the first message
+class TLateThrower : public ICoroActor {
+public:
+    explicit TLateThrower(std::atomic<int>& received)
+        : Received(received)
+    { }
+
+    TFuture<void> CoReceive(TMessageId, TBlob, TActorContext::TPtr ctx) override {
+        co_await ctx->Sleep(std::chrono::nanoseconds(0));
+        if (Received.fetch_add(1) == 0) {
+            throw std::runtime_error("the first handler fails after its sleep");
+        }
+    }
+
+    std::atomic<int>& Received;
+};
+
+// A handler that throws after it suspended is logged, and its actor goes on
+void test_pool_suspended_handler_exception() {
+    std::atomic<int> received = 0;
+    {
+        TRunningPool running(2);
+        auto& sys = running.System;
+        const auto id = sys.Register(std::make_unique<TLateThrower>(received));
+        for (int i = 0; i < 3; ++i) {
+            sys.Send(TActorId{}, id, TCount::MessageId, TBlob{});
+        }
+        sys.Send<TPoison>(TActorId{}, id);
+        running.Pool.Start();
+        ASSERT_TRUE(WaitFor([&] { return sys.ActorsSize() == 0; }));
+    }
+    ASSERT_EQ(received.load(), 3);
 }
 
 void test_pool_rejects_bad_size() {
@@ -487,6 +857,12 @@ int main(int argc, char* argv[]) {
     ADD_TEST(unit_test, test_pool_handler_exceptions);
     ADD_TEST(my_unit_poller, test_pool_busy_loop_polls);
     ADD_TEST(unit_test, test_pool_unsupported_features_abort);
+    ADD_TEST(unit_test, test_pool_sleep_zero);
+    ADD_TEST(unit_test, test_pool_instant_ask);
+    ADD_TEST(unit_test, test_pool_external_ask);
+    ADD_TEST(unit_test, test_pool_ask_answered_before_await);
+    ADD_TEST(unit_test, test_pool_cancel_races_fire);
+    ADD_TEST(unit_test, test_pool_suspended_handler_exception);
     ADD_TEST(unit_test, test_pool_rejects_bad_size);
 #endif
 
