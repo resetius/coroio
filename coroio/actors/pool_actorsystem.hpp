@@ -3,7 +3,11 @@
 #ifndef _WIN32
 
 #include "actor.hpp"
+#include "envelope_reader.hpp"
+#include "inbound.hpp"
+#include "pool_node.hpp"
 
+#include <coroio/accept_errors.hpp>
 #include <coroio/grow_mailbox.hpp>
 #include <coroio/loop_pool.hpp>
 #include <coroio/notifier.hpp>
@@ -12,6 +16,7 @@
 #include <atomic>
 #include <bit>
 #include <bitset>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <functional>
@@ -22,6 +27,7 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -48,16 +54,25 @@ namespace NActors {
  * is called on, for a handler its own loop; `Cancel` works from any thread, and does not take
  * back a message whose timer has fired.
  *
- * Not supported yet: a send to another node aborts the process with a message. A notifier
- * from `CreateNotifier` and a socket owned by an actor must not outlive its handler: the
- * actor may be destroyed on another loop. Nor may a handler start a coroutine of its own
- * (`TVoidTask`, a stored `TFuture`): it would run beside the next handler of its actor.
+ * Other nodes are reached through `TPoolNode`s (`AddNode`), one per peer, each writing its socket
+ * on its own home loop. A handler frames a message for another node under the lock of the node, and
+ * the loop of the handler wakes the node's writer at the end of its pass. `Serve` accepts the
+ * inbound connections on loop 0 and hands them to the loops in turn; the loop of a connection reads
+ * it, deserializes the types registered with `TMessagesFactory::RegisterDeserializer`, and puts the
+ * envelopes straight into the mailboxes, with one wake-up per loop for each read.
+ *
+ * Not supported yet: a notifier from `CreateNotifier` and a socket owned by an actor must not
+ * outlive its handler: the actor may be destroyed on another loop. Nor may a handler start a
+ * coroutine of its own (`TVoidTask`, a stored `TFuture`): it would run beside the next handler of
+ * its actor.
  *
  * @code
- * TLoopPool<TDefaultPoller> pool(4);
- * TPoolActorSystem<TDefaultPoller> sys(pool);    // before pool.Start()
+ * TLoopPool<TDefaultPoller> pool(3);
+ * TPoolActorSystem<TDefaultPoller> sys(pool, 1);   // before pool.Start()
+ * sys.AddNode(2, std::make_unique<TPoolNode<TDefaultPoller>>(pool, 1, factory, resolver, socketFactory, peer));
  * auto id = sys.Register(std::make_unique<MyActor>());
  * sys.Send<StartMsg>(id, id);
+ * sys.Serve(std::move(listener));                  // a listening socket on pool.Poller(0)
  * pool.Start();
  * // On the thread of loop 0, as an HTTP handler that runs there:
  * auto reply = co_await sys.Home().Ask<Reply>(id, Question{});
@@ -79,11 +94,14 @@ public:
      * the pool is not started afterwards: it destroys the coroutines it left on the pollers of the
      * pool, and a `Schedule` from outside the loops leaves a task in the pool that refers to it.
      *
+     * @param logger Optional; called on the loops of the pool, from several at once, about the
+     *        failures of the transport.
      * @throws std::invalid_argument if the pool has no loops or more than 64.
      */
-    explicit TPoolActorSystem(TLoopPool<TPoller>& pool, TNodeId nodeId = 1)
-        : NodeId_(nodeId)
-        , Pool_(pool)
+    explicit TPoolActorSystem(TLoopPool<TPoller>& pool, TNodeId nodeId = 1, std::function<void(const std::string&)> logger = {})
+        : Pool_(pool)
+        , NodeId_(nodeId)
+        , Logger_(std::move(logger))
     {
         const size_t size = pool.Size();
         if (size == 0 || size > MaxLoops) {
@@ -128,8 +146,8 @@ public:
      * @throws std::invalid_argument if the id is out of that range or taken.
      */
     TActorId RegisterWellKnown(TLocalActorId id, IActor::TPtr actor) {
-        for (const auto& loop : Loops_) {
-            if (loop->OnThisThread()) {
+        for (size_t i = 0; i < Pool_.Size(); ++i) {
+            if (Pool_.OnThisThread(i)) {
                 Unsupported("RegisterWellKnown on a thread of the pool");
             }
         }
@@ -144,7 +162,64 @@ public:
     /// Sends a typed message, see `IActorRuntime::Send<T>`. Any thread.
     template<typename T, typename... Args>
     void Send(TActorId sender, TActorId recipient, Args&&... args) {
+        if constexpr (!is_local_message_v<T>) {
+            if (recipient.NodeId() != NodeId_) {
+                // Not through RemoteStream: from outside the loops the stream releases the lock if the writer throws
+                if (auto* node = Node(recipient.NodeId())) {
+                    {
+                        typename TPoolNode<TPoller>::TFrames frames(*node);
+                        SerializeFarInplace<T>(frames, sender, recipient, std::forward<Args>(args)...);
+                    }
+                    node->Drain();
+                } else {
+                    Log("Cannot send message to actor on different node: " + recipient.ToString());
+                }
+                return;
+            }
+        }
         Loops_[0]->template Send<T>(sender, recipient, std::forward<Args>(args)...);
+    }
+
+    /**
+     * @brief Adds the node of peer `id`: messages to its actors go through `node`. Call before `pool.Start()`.
+     *
+     * `node` belongs to the pool of this system and writes on its home loop.
+     */
+    void AddNode(TNodeId id, std::unique_ptr<TPoolNode<TPoller>> node) {
+        if (id == NodeId_) {
+            throw std::invalid_argument("TPoolActorSystem: a node cannot have the id of this system");
+        }
+        if (Nodes_.size() <= id) {
+            Nodes_.resize(id + 1);
+            for (auto& loop : Loops_) {
+                loop->Dirty_.resize(id + 1);
+            }
+        }
+        Nodes_[id] = std::move(node);
+    }
+
+    /**
+     * @brief Accepts the connections of other nodes on `listener` and starts connecting the nodes.
+     *        Call once, before `pool.Start()`.
+     *
+     * `listener` is a bound, listening socket on `pool.Poller(0)`. Connection k is read on loop k mod N
+     * with `TZeroCopyEnvelopeReaderV2`. As with `TActorSystem::Serve`, a connection does not stop for the
+     * blobs that its actors keep: flow control is the application's.
+     */
+    void Serve(typename TPoller::TSocket listener) {
+        for (auto& node : Nodes_) {
+            if (node) {
+                node->StartConnect();
+            }
+        }
+        Acceptor_ = Accept(std::move(listener));
+    }
+
+    /// `Serve`, and the payloads of the types `factory` can deserialize are deserialized on the loop of
+    /// their connection. `factory` outlives the system; register its deserializers before `pool.Start()`.
+    void Serve(typename TPoller::TSocket listener, const TMessagesFactory& factory) {
+        Factory_ = &factory;
+        Serve(std::move(listener));
     }
 
     /// The number of registered actors that have not processed their `TPoison` yet. Any thread.
@@ -164,6 +239,8 @@ public:
     }
 
 private:
+    using TSocket = typename TPoller::TSocket;
+
     static constexpr size_t MaxLoops = 64;
     // Messages one run of an actor takes before it goes to the tail of the queue
     static constexpr uint32_t MessagesPerRun = 64;
@@ -223,9 +300,11 @@ private:
         try {
             throw;
         } catch (const std::exception& ex) {
-            std::cerr << "TPoolActorSystem: " << where << " threw: " << ex.what() << "\n";
+            // Loops may report at once: one fprintf each, as operator<< on one std::cerr from two
+            // threads is a data race in libc++ (TSan)
+            std::fprintf(stderr, "TPoolActorSystem: %s threw: %s\n", where, ex.what());
         } catch (...) {
-            std::cerr << "TPoolActorSystem: " << where << " threw\n";
+            std::fprintf(stderr, "TPoolActorSystem: %s threw\n", where);
         }
     }
 
@@ -367,12 +446,26 @@ private:
         return std::move(node.mapped());
     }
 
-    // Wakes loop `index` if it sleeps. Pairs with the park of TLoopRuntime::Work: both sides
-    // change IdleMask_ with a read-modify-write, so one of them sees the other.
-    void Wake(uint16_t index) {
-        const uint64_t bit = uint64_t(1) << index;
-        if (IdleMask_.fetch_and(~bit, std::memory_order_acq_rel) & bit) {
-            Loops_[index]->Notifier_.Notify();
+    TPoolNode<TPoller>* Node(TNodeId id) const {
+        return id < Nodes_.size() ? Nodes_[id].get() : nullptr;
+    }
+
+    void Log(const std::string& message) const {
+        if (Logger_) {
+            Logger_(message);
+        }
+    }
+
+    // Wakes the loops of `mask` that sleep, after the pushes into their inboxes. Pairs with the park of
+    // TLoopRuntime::Work: both sides change IdleMask_ with a read-modify-write, so one of them sees the other.
+    void WakeLoops(uint64_t mask) {
+        if (!mask) {
+            return;
+        }
+        uint64_t idle = IdleMask_.fetch_and(~mask, std::memory_order_acq_rel) & mask;
+        while (idle) {
+            Loops_[std::countr_zero(idle)]->Notifier_.Notify();
+            idle &= idle - 1;
         }
     }
 
@@ -405,22 +498,12 @@ private:
         using IActorRuntime::Send;
         void Send(TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob) override {
             if (recipient.NodeId() != NodeId_) {
-                Unsupported("actors on other nodes");
-            }
-            TSlot* slot = System_.Find(recipient.ActorId());
-            if (!slot) {
+                SendRemote(TEnvelope{sender, recipient, messageId, std::move(blob)});
                 return;
             }
-            auto* mailbox = slot->Mailbox.load(std::memory_order_acquire);
-            // The cookie is checked again when the message is taken: the slot may get a new actor in between
-            if (!mailbox || slot->Cookie.load(std::memory_order_relaxed) != recipient.Cookie()) {
-                return;
-            }
-            mailbox->Push(TEnvelope{sender, recipient, messageId, std::move(blob)});
-            // The token goes to the sender that finds it free; it schedules the actor
-            if (!(slot->State.fetch_or(Owned | Mail, std::memory_order_acq_rel) & Owned)) {
-                Enqueue(recipient.ActorId(), *slot);
-            }
+            uint64_t wake = 0;
+            Deliver(TEnvelope{sender, recipient, messageId, std::move(blob)}, wake);
+            System_.WakeLoops(wake);
         }
 
         using IActorRuntime::Schedule;
@@ -458,7 +541,9 @@ private:
             const TActorId actorId{NodeId_, id, slot.Cookie.load(std::memory_order_relaxed)};
             // The first run calls AfterRegister. Through the inbox: no loop runs the actor before a
             // handler that registers it is back, as on TActorSystem, where it runs after that handler.
-            PushInbox(id);
+            uint64_t wake = 0;
+            PushInbox(id, wake);
+            System_.WakeLoops(wake);
             return actorId;
         }
 
@@ -482,7 +567,9 @@ private:
             // Not to a queue that other loops steal from: the next run destroys this frame, so it
             // must not start before this coroutine has finished
             try {
-                PushInbox(id);
+                uint64_t wake = 0;
+                PushInbox(id, wake);
+                System_.WakeLoops(wake);
             } catch (...) {
                 Fail();
             }
@@ -531,12 +618,138 @@ private:
             }
         }
 
-        IOutputStream* RemoteStream(TActorId) override {
-            Unsupported("actors on other nodes");
+        // Puts an envelope for a local actor into its mailbox; a loop that has to be woken goes to `wake`
+        void Deliver(TEnvelope&& envelope, uint64_t& wake) {
+            const TActorId recipient = envelope.Recipient;
+            TSlot* slot = System_.Find(recipient.ActorId());
+            if (!slot) {
+                return;
+            }
+            auto* mailbox = slot->Mailbox.load(std::memory_order_acquire);
+            // The cookie is checked again when the message is taken: the slot may get a new actor in between
+            if (!mailbox || slot->Cookie.load(std::memory_order_relaxed) != recipient.Cookie()) {
+                return;
+            }
+            mailbox->Push(std::move(envelope));
+            // The token goes to the sender that finds it free; it schedules the actor
+            if (!(slot->State.fetch_or(Owned | Mail, std::memory_order_acq_rel) & Owned)) {
+                Enqueue(recipient.ActorId(), *slot, wake);
+            }
         }
 
-        void DropLocalMessage(TActorId) override {
-            Unsupported("actors on other nodes");
+        // Frames a blob for another node. A handler leaves the flush to the end of the pass.
+        void SendRemote(TEnvelope&& envelope) {
+            const TNodeId nodeId = envelope.Recipient.NodeId();
+            auto* node = System_.Node(nodeId);
+            if (!node) {
+                System_.Log("Cannot send message to actor on different node: " + envelope.Recipient.ToString());
+                return;
+            }
+            const bool inPass = RunsHere();
+            if (inPass || System_.Pool_.OnThisThread(Index_)) {
+                // A writer that threw may still hold the lock of this very node
+                Stream_.Release();
+                node->Send(std::move(envelope));
+                MarkDirty(nodeId, inPass);
+            } else {
+                node->Send(std::move(envelope));
+                node->Drain();
+            }
+        }
+
+        // Stream_ holds the lock of the node for the frame, and its Commit releases it
+        IOutputStream* RemoteStream(TActorId recipient) override {
+            auto* node = System_.Node(recipient.NodeId());
+            if (!node) {
+                System_.Log("Cannot send message to actor on different node: " + recipient.ToString());
+                return nullptr;
+            }
+            // The next pass flushes the node and releases a lock that a throwing writer left
+            const bool inPass = RunsHere();
+            if (!inPass && !System_.Pool_.OnThisThread(Index_)) {
+                Unsupported("a typed send to another node through a handler's context on another thread");
+            }
+            MarkDirty(recipient.NodeId(), inPass);
+            Stream_.Begin(*node);
+            return &Stream_;
+        }
+
+        void DropLocalMessage(TActorId recipient) override {
+            System_.Log("Local message cannot be sent to a remote actor: " + recipient.ToString());
+        }
+
+        // This loop only: the node gets a Drain at the end of the pass. A handler that resumed outside
+        // a pass (after Sleep, Ask, I/O) gets one soon: the loop runs a pass when it polls next.
+        void MarkDirty(TNodeId id, bool inPass) {
+            if (!Dirty_[id]) {
+                Dirty_[id] = 1;
+                DirtyNodes_.push_back(id);
+                if (!inPass) {
+                    System_.WakeLoops(uint64_t(1) << Index_);
+                }
+            }
+        }
+
+        // This loop only, at the end of a pass: the writers of the nodes on this loop write at once
+        void DrainNodes() {
+            Stream_.Release();
+            for (TNodeId id : DirtyNodes_) {
+                Dirty_[id] = 0;
+                System_.Nodes_[id]->Drain();
+            }
+            DirtyNodes_.clear();
+        }
+
+        struct TConnection {
+            explicit TConnection(TSocket socket)
+                : Socket(std::move(socket))
+            { }
+
+            TSocket Socket;
+            // Declared after Socket, so it is destroyed first
+            TFuture<void> Reader;
+        };
+
+        // What a connection of this loop hands its envelopes to, see ReadInbound
+        struct TInbound {
+            // Never, as in TActorSystem::Serve and io2: actors may keep zero-copy blobs as long as they like,
+            // and flow control is the application's (qdbd bounds the data in flight with its stream window)
+            bool Full() const {
+                return false;
+            }
+
+            void Deliver(TEnvelope&& envelope, size_t) {
+                Loop.Deliver(std::move(envelope), Wake);
+            }
+
+            // One wake-up per loop for the envelopes of a read. This loop runs its own share at once: a notify
+            // to itself costs a poll round and two syscalls, -60% for a 0 B ping with --threads 1 on the Mac
+            // (26k vs 65k msg/s at --inflight 1). A pass that leaves work behind wakes the loop as usual.
+            void Flush() {
+                const uint64_t self = uint64_t(1) << Loop.Index_;
+                const uint64_t wake = std::exchange(Wake, 0);
+                Loop.System_.WakeLoops(wake & ~self);
+                if ((wake & self) && Loop.Pass()) {
+                    Loop.System_.WakeLoops(self);
+                }
+            }
+
+            TLoopRuntime& Loop;
+            uint64_t Wake = 0;
+        };
+
+        // This loop: forgets the connections that have finished and reads `socket`
+        void Adopt(TSocket socket) {
+            std::erase_if(Connections_, [](const auto& connection) {
+                return connection->Reader.done();
+            });
+            auto& connection = *Connections_.emplace_back(std::make_unique<TConnection>(std::move(socket)));
+            connection.Reader = Read(connection.Socket);
+        }
+
+        TFuture<void> Read(TSocket& socket) {
+            TInbound inbound{*this};
+            co_await ReadInbound<TZeroCopyEnvelopeReaderV2>(socket, *Poller, NodeId_, System_.Factory_, System_.Logger_, inbound);
         }
 
         // True on the thread of this loop while it runs actors: a handler of this loop is the caller
@@ -544,13 +757,8 @@ private:
             return Running_.load(std::memory_order_relaxed) == std::this_thread::get_id();
         }
 
-        // True on the thread of this loop, also outside its passes; written once, see RunsHere
-        bool OnThisThread() const {
-            return Thread_.load(std::memory_order_relaxed) == std::this_thread::get_id();
-        }
-
         // The caller holds the token of `id`
-        void Enqueue(TLocalActorId id, TSlot& slot) {
+        void Enqueue(TLocalActorId id, TSlot& slot, uint64_t& wake) {
             if (RunsHere()) {
                 // Sent by a handler of this loop: the LIFO slot, its previous actor to the tail
                 if (Lifo_) {
@@ -558,15 +766,15 @@ private:
                 }
                 Lifo_ = id;
             } else {
-                System_.Loops_[slot.LastLoop.load(std::memory_order_relaxed)]->PushInbox(id);
+                System_.Loops_[slot.LastLoop.load(std::memory_order_relaxed)]->PushInbox(id, wake);
             }
         }
 
-        // Any thread
-        void PushInbox(TLocalActorId id) {
+        // Any thread. The loop goes to `wake` unless the caller runs its pass.
+        void PushInbox(TLocalActorId id, uint64_t& wake) {
             Inbox_.Push(TLocalActorId{id});
             if (!RunsHere()) {
-                System_.Wake(Index_);
+                wake |= uint64_t(1) << Index_;
             }
         }
 
@@ -718,6 +926,7 @@ private:
                 }
                 Run(id, System_.Slot(id));
             }
+            DrainNodes();
             Running_.store(std::thread::id{}, std::memory_order_relaxed);
             return runs == RunsPerPass;
         }
@@ -726,7 +935,6 @@ private:
             // Woken on the loop's own thread: an eager coroutine must not be resumed elsewhere
             // from its first suspension (see TLoopThread::Post)
             co_await Poller->Yield();
-            Thread_.store(std::this_thread::get_id(), std::memory_order_relaxed);
             const uint64_t bit = uint64_t(1) << Index_;
             // A loop that stopped here would leave its actors without a word: stop the process
             try {
@@ -755,8 +963,6 @@ private:
         const uint16_t Index_;
         // The id of the loop's thread while it runs a pass, see RunsHere
         std::atomic<std::thread::id> Running_;
-        // The id of the loop's thread, from its first step
-        std::atomic<std::thread::id> Thread_;
         TNotifier<TPoller> Notifier_;
         TGrowMailbox<TLocalActorId> Inbox_;
         TRunQueue Local_;
@@ -766,14 +972,48 @@ private:
         // The timers of Arm, earliest first
         std::priority_queue<std::pair<TTime, unsigned>, std::vector<std::pair<TTime, unsigned>>, std::greater<>> Due_;
         TFuture<void> Timer_;
+        // This loop only: the frame being written by a handler, and the nodes to drain at the end of the pass
+        typename TPoolNode<TPoller>::TFrames Stream_;
+        std::vector<uint8_t> Dirty_;
+        std::vector<TNodeId> DirtyNodes_;
+        std::vector<std::unique_ptr<TConnection>> Connections_;
         // Last: it starts in the constructor and is destroyed first
         TFuture<void> Worker_;
 
         friend class TPoolActorSystem;
     };
 
-    const TNodeId NodeId_;
+    // Loop 0. Connection k goes to loop k mod N.
+    TFuture<void> Accept(TSocket listener) {
+        size_t next = 0;
+        while (true) {
+            auto client = co_await listener.Accept();
+            if (client) {
+                client->SetNoDelay();
+                // Fresh from accept, so no registration is left on this poller. Moved here, not in Adopt: a task
+                // that a stopped loop never ran then closes the socket on that loop, which outlives its tasks.
+                client->Reassign(&Pool_.Poller(next));
+                Pool_.Submit(next, Adopt(*Loops_[next], std::move(*client)));
+                next = (next + 1) % Loops_.size();
+            } else if (!IsTransientAcceptError(client.error())) {
+                Log("Accept failed: " + std::system_category().message(client.error()));
+                co_await Pool_.Poller(0).Sleep(std::chrono::milliseconds(100));
+            }
+        }
+    }
+
+    // Reads an accepted socket on `loop`, whose poller it already has
+    static TFuture<void, TLazyDetachedPolicy> Adopt(TLoopRuntime& loop, TSocket socket) {
+        loop.Adopt(std::move(socket));
+        co_return;
+    }
+
     TLoopPool<TPoller>& Pool_;
+    const TNodeId NodeId_;
+    const std::function<void(const std::string&)> Logger_;
+    // Set before the pool starts, read-only then
+    std::vector<std::unique_ptr<TPoolNode<TPoller>>> Nodes_;
+    const TMessagesFactory* Factory_ = nullptr;
     std::vector<std::unique_ptr<TLoopRuntime>> Loops_;
     // Read by every send, so next to the fields that are only read, not to those written below
     std::atomic<TChunk*> Chunks_[ChunkCount] = {};
@@ -788,6 +1028,8 @@ private:
     std::mutex TimerLock_;
     std::unordered_map<unsigned, TTimer> Timers_;
     unsigned LastTimerId_ = 0;
+    // Last: it accepts on loop 0 until the system is destroyed
+    TFuture<void> Acceptor_;
 };
 
 } // namespace NActors

@@ -125,6 +125,29 @@ inline void WritePayloads(char* data, std::vector<TDeferredPayload>& deferred) n
 }
 
 /**
+ * @brief When a coroutine whose reads or writes do not block lets its loop poll: after 1 ms of work.
+ *
+ * Such a coroutine does not suspend, and the other coroutines of its loop would wait for it. A poll
+ * round costs ~12 us on the Mac (kevent), so about 1%. A count of bytes does not bound the time:
+ * 2 MiB of 24-byte frames at 3.2M msg/s went 27 ms without a poll, and 256 KiB frames lost 8%.
+ */
+class TYieldClock {
+public:
+    /// True once 1 ms has passed since the last `Restart`
+    bool Due() const {
+        return TClock::now() - Last_ >= std::chrono::milliseconds(1);
+    }
+
+    /// After a turn of the poller: a `Yield()`, or a wait of the coroutine
+    void Restart() {
+        Last_ = TClock::now();
+    }
+
+private:
+    TTime Last_ = TClock::now();
+};
+
+/**
  * @brief Connects `socket` to `hostPort` and writes the filler frame of `offset` (see `WriteFiller`),
  *        trying again after a 1 s back-off until it succeeds.
  *

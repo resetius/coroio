@@ -367,39 +367,6 @@ struct TWhat {
     static constexpr TMessageId MessageId = 501;
 };
 
-// Runs `use` in a handler on the pool
-void RunOnPool(std::function<void(TActorContext::TPtr&)> use) {
-    class TUser : public IActor {
-    public:
-        explicit TUser(std::function<void(TActorContext::TPtr&)> use)
-            : Use(std::move(use))
-        { }
-
-        void Receive(TMessageId, TBlob, TActorContext::TPtr ctx) override {
-            Use(ctx);
-        }
-
-        std::function<void(TActorContext::TPtr&)> Use;
-    };
-
-    TRunningPool running(2);
-    const auto id = running.System.Register(std::make_unique<TUser>(std::move(use)));
-    running.System.Send<TWhat>(id, id);
-    running.Pool.Start();
-    std::this_thread::sleep_for(std::chrono::seconds(10));
-}
-
-// What the pool does not support yet stops the process with a message
-void test_pool_unsupported_features_abort() {
-    GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_DEATH(RunOnPool([](auto& ctx) {
-        ctx->template Send<TWhat>(TActorId{2, 200, 1});
-    }), "does not support actors on other nodes");
-    EXPECT_DEATH(RunOnPool([](auto& ctx) {
-        ctx->Send(TActorId{2, 200, 1}, TWhat::MessageId, TBlob{});
-    }), "does not support actors on other nodes");
-}
-
 // The long tests run a tenth of their size where the code is slower: sanitizers, no optimization
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__) || !defined(NDEBUG)
 constexpr uint32_t SizeDivisor = 10;
@@ -952,7 +919,6 @@ int main(int argc, char* argv[]) {
     ADD_TEST(unit_test, test_pool_spreads_work);
     ADD_TEST(unit_test, test_pool_handler_exceptions);
     ADD_TEST(my_unit_poller, test_pool_busy_loop_polls);
-    ADD_TEST(unit_test, test_pool_unsupported_features_abort);
     ADD_TEST(unit_test, test_pool_sleep_zero);
     ADD_TEST(unit_test, test_pool_instant_ask);
     ADD_TEST(unit_test, test_pool_external_ask);

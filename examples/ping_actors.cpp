@@ -2,6 +2,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <thread>
 #include <vector>
 #include <set>
 #include <coroio/all.hpp>
@@ -10,6 +11,7 @@
 #include <coroio/actors/actorsystem.hpp>
 
 #include "ping_actors_io.h"
+#include "ping_actors_pool.h"
 
 #include <cstdint>
 
@@ -203,6 +205,73 @@ public:
     std::vector<TNodeId> NodeIds;
 };
 
+// Calls run.template operator()<Size>() with the Size of --message-size; false for another size
+template<typename TRun>
+bool WithMessageSize(int messageSize, TRun&& run) {
+    switch (messageSize) {
+    case 0: run.template operator()<0>(); return true;
+    case 8: run.template operator()<8>(); return true;
+    case 16: run.template operator()<16>(); return true;
+    case 32: run.template operator()<32>(); return true;
+    case 64: run.template operator()<64>(); return true;
+    case 128: run.template operator()<128>(); return true;
+    case 256: run.template operator()<256>(); return true;
+    case 512: run.template operator()<512>(); return true;
+    case 1024: run.template operator()<1024>(); return true;
+    case 2048: run.template operator()<2048>(); return true;
+    case 4096: run.template operator()<4096>(); return true;
+    case 65536: run.template operator()<65536>(); return true;
+    case 262144: run.template operator()<262144>(); return true;
+    default: return false;
+    }
+}
+
+// The ping actor of this node, with its message types registered in `factory`
+template<size_t Size>
+IActor::TPtr MakePingActor(TMessagesFactory& factory, bool deferred, bool isFirstNode, int messages, TNodeId nextNodeId, const std::vector<TNodeId>& nodeIds) {
+    factory.RegisterSerializer<TPingMessage<Size>>();
+    if (deferred) {
+        factory.RegisterPayloadWriter<TBulkPing>();
+        factory.RegisterDeserializer<TBulkPing>();
+        return std::make_unique<TBulkPingActor>(isFirstNode, messages, nextNodeId, nodeIds, Size);
+    }
+    return std::make_unique<TPingActor<Size>>(isFirstNode, messages, nextNodeId, nodeIds);
+}
+
+#ifndef _WIN32
+// --threads: the same actors on a TPoolActorSystem, see ping_actors_pool.h; the first pings come from this thread
+template<typename TPoller>
+int RunOnPool(int threads, TNodeId myNodeId, const std::vector<std::tuple<int, THostPort>>& nodes, int port, TMessagesFactory& factory,
+    int messageSize, bool deferred, int messages, int inflight, int delay, TNodeId nextNodeId, const std::vector<TNodeId>& nodeIds)
+{
+    auto pool = MakePoolActors<TPoller>(threads, myNodeId, nodes, port, factory);
+    const bool isFirstNode = myNodeId == nodeIds.front();
+    TActorId pingActorId;
+    const bool known = WithMessageSize(messageSize, [&]<size_t Size>() {
+        pingActorId = pool->Register(MakePingActor<Size>(factory, deferred, isFirstNode, messages, nextNodeId, nodeIds));
+    });
+    if (!known) {
+        std::cerr << "Unsupported message size: " << messageSize << "\n";
+        return -1;
+    }
+    pool->Start();
+    if (isFirstNode) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        const TActorId from{0, 0, 0};
+        const TActorId to{myNodeId, pingActorId.ActorId(), pingActorId.Cookie()};
+        std::cerr << "Sending first ping from: " << from.ToString() << " to: " << to.ToString() << "\n";
+        // The actors do not read the payload of a ping
+        for (int i = 0; i < inflight; ++i) {
+            pool->Send(from, to, TPingMessage<0>::MessageId, TBlob{});
+        }
+    }
+    while (pool->ActorsSize() > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return pool->Stop() ? 0 : 1;
+}
+#endif
+
 template<typename TPoller>
 int templatedMain(int argc, char** argv) {
     TInitializer init;
@@ -222,6 +291,7 @@ int templatedMain(int argc, char** argv) {
     int ioThreads = 0;
     int ioInbound = 1;
     int deferred = 0;
+    int threads = 0;
 
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--node") && i + 1 < argc) {
@@ -287,9 +357,19 @@ int templatedMain(int argc, char** argv) {
                 std::cerr << "Invalid --deferred. Use 1 to serialize and read the pings on the I/O threads.\n";
                 return -1;
             }
+        } else if (!strcmp(argv[i], "--threads") && i + 1 < argc) {
+            threads = std::stoi(argv[++i]);
+            if (threads < 1) {
+                std::cerr << "Invalid --threads. Use 1 or more loops of a TPoolActorSystem.\n";
+                return -1;
+            }
+#ifdef _WIN32
+            std::cerr << "--threads is not available on Windows.\n";
+            return -1;
+#endif
         } else if (!strcmp(argv[i], "--help")) {
             std::cout << "Usage: " << argv[0] << " [--node host:port:nodeId] [--node-id id] [--delay ms] [--inflight n] [--messages n] [--message-size size]"
-                << " [--reader-type 0|1] [--io-threads 0|1|2] [--io-inbound 0|1] [--deferred 0|1]\n";
+                << " [--reader-type 0|1] [--io-threads 0|1|2] [--io-inbound 0|1] [--deferred 0|1] [--threads n]\n";
             return 0;
         } else if (!strcmp(argv[i], "--method")) {
             if (i + 1 < argc) {
@@ -305,8 +385,12 @@ int templatedMain(int argc, char** argv) {
         std::cerr << "--io-threads 2 reads the inbound connections on the second thread.\n";
         return -1;
     }
-    if (deferred && ioThreads == 0) {
-        std::cerr << "--deferred 1 needs --io-threads 1 or 2.\n";
+    if (deferred && ioThreads == 0 && threads == 0) {
+        std::cerr << "--deferred 1 needs --io-threads 1 or 2, or --threads.\n";
+        return -1;
+    }
+    if (threads > 0 && (ioThreads > 0 || readerType != 1)) {
+        std::cerr << "--threads reads with --reader-type 1 and has no --io-threads.\n";
         return -1;
     }
 #ifndef _WIN32
@@ -334,12 +418,8 @@ int templatedMain(int argc, char** argv) {
     };
 
     std::vector<TNodeId> nodeIds;
-    TActorSystem sys(&loop.Poller(), myNodeId);
     for (auto&& [nodeId, hostPort] : nodes) {
-        if (nodeId != myNodeId) {
-            std::cerr << "Adding node with id: " << nodeId << "\n";
-            sys.AddNode(nodeId, makeNode(hostPort));
-        } else {
+        if (nodeId == myNodeId) {
             port = hostPort.GetPort();
         }
         nodeIds.push_back(nodeId);
@@ -353,6 +433,19 @@ int templatedMain(int argc, char** argv) {
     int myIdx = std::distance(nodeIds.begin(), it);
     int nextIdx = (myIdx + 1) % nodeIds.size();
     TNodeId nextNodeId = nodeIds[nextIdx];
+#ifndef _WIN32
+    if (threads > 0) {
+        return RunOnPool<TPoller>(threads, myNodeId, nodes, port, factory, messageSize, deferred, messages, inflight, delay, nextNodeId, nodeIds);
+    }
+#endif
+
+    TActorSystem sys(&loop.Poller(), myNodeId);
+    for (auto&& [nodeId, hostPort] : nodes) {
+        if (nodeId != myNodeId) {
+            std::cerr << "Adding node with id: " << nodeId << "\n";
+            sys.AddNode(nodeId, makeNode(hostPort));
+        }
+    }
 
     TAddress address{"::", port};
     auto serve = [&]<typename TEnvelopeReader>() {
@@ -383,18 +476,8 @@ int templatedMain(int argc, char** argv) {
 
     auto runner = [&]<size_t MessageSize>() {
         using TPingMessageType = TPingMessage<MessageSize>;
-        using TPingActorType = TPingActor<MessageSize>;
 
-        factory.RegisterSerializer<TPingMessageType>();
-        TActorId pingActorId;
-        if (deferred) {
-            factory.RegisterPayloadWriter<TBulkPing>();
-            factory.RegisterDeserializer<TBulkPing>();
-            pingActorId = sys.Register(std::make_unique<TBulkPingActor>(myNodeId == nodeIds.front(), messages, nextNodeId, nodeIds, MessageSize));
-        } else {
-            auto pingActor = std::make_unique<TPingActorType>(myNodeId == nodeIds.front(), messages, nextNodeId, nodeIds);
-            pingActorId = sys.Register(std::move(pingActor));
-        }
+        const TActorId pingActorId = sys.Register(MakePingActor<MessageSize>(factory, deferred, myNodeId == nodeIds.front(), messages, nextNodeId, nodeIds));
 
         if (myNodeId == nodeIds.front()) {
             auto firstPing = [&]() -> TVoidTask {
@@ -412,21 +495,7 @@ int templatedMain(int argc, char** argv) {
         }
     };
 
-    switch (messageSize) {
-    case 0: runner.template operator()<0>(); break;
-    case 8: runner.template operator()<8>(); break;
-    case 16: runner.template operator()<16>(); break;
-    case 32: runner.template operator()<32>(); break;
-    case 64: runner.template operator()<64>(); break;
-    case 128: runner.template operator()<128>(); break;
-    case 256: runner.template operator()<256>(); break;
-    case 512: runner.template operator()<512>(); break;
-    case 1024: runner.template operator()<1024>(); break;
-    case 2048: runner.template operator()<2048>(); break;
-    case 4096: runner.template operator()<4096>(); break;
-    case 65536: runner.template operator()<65536>(); break;
-    case 262144: runner.template operator()<262144>(); break;
-    default:
+    if (!WithMessageSize(messageSize, runner)) {
         std::cerr << "Unsupported message size: " << messageSize << "\n";
 #ifndef _WIN32
         // As on the normal path: the inbound and the delivery go before the actor system
