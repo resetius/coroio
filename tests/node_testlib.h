@@ -370,43 +370,6 @@ struct TPlainSetup {
     TNode<TPoller> Node;
 };
 
-// The test thread writes frames into a node with a producer lock as a handler of TPoolActorSystem
-// does: the lock is taken at the first call of a frame and released by its Commit
-template<typename TNodeType>
-class TLockedFrames final : public IOutputStream {
-public:
-    explicit TLockedFrames(TNodeType& node)
-        : Node_(node)
-    { }
-
-    std::span<char> Acquire(size_t size) override {
-        Lock();
-        return Node_.Acquire(size);
-    }
-
-    void Commit(size_t size) override {
-        Node_.Commit(size);
-        Locked_ = false;
-        Node_.ProducerLock().unlock();
-    }
-
-    uint64_t Offset() const override {
-        Lock();
-        return Node_.Offset();
-    }
-
-private:
-    void Lock() const {
-        if (!Locked_) {
-            Node_.ProducerLock().lock();
-            Locked_ = true;
-        }
-    }
-
-    TNodeType& Node_;
-    mutable bool Locked_ = false;
-};
-
 // The offset of the next frame, read under the producer lock of the node
 template<typename TNodeType>
 uint64_t LockedOffset(TNodeType& node) {

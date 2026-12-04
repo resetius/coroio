@@ -28,14 +28,14 @@ struct TPoolSetup {
         Pool.Join();
     }
 
-    TLockedFrames<TPoolNode<TPoller>>& Frames() {
+    typename TPoolNode<TPoller>::TFrames& Frames() {
         return Out;
     }
 
     TLoopPool<TPoller> Pool{Loops};
     TResolver Resolver;
     TPoolNode<TPoller> Node;
-    TLockedFrames<TPoolNode<TPoller>> Out;
+    typename TPoolNode<TPoller>::TFrames Out;
 };
 
 } // namespace

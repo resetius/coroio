@@ -128,12 +128,76 @@ public:
     TPoolNode(const TPoolNode&) = delete;
     TPoolNode& operator=(const TPoolNode&) = delete;
 
-    /// The lock of the producer side. Hold it across `Offset`, `Acquire` and `Commit` of one frame,
-    /// and call neither `Send` nor `Drain` while holding it: on the home loop `Drain` runs the writer
-    /// at once, which then waits for this lock forever.
+    /// The lock of the producer side, held across `Offset`, `Acquire` and `Commit` of one frame: by
+    /// `TFrames`, or by a `std::lock_guard` around one `SerializeFarInplace`. Call neither `Send` nor
+    /// `Drain` while holding it: on the home loop `Drain` runs the writer at once, which then waits for
+    /// this lock forever.
     TFrameLock& ProducerLock() {
         return Lock_;
     }
+
+    /**
+     * @brief Writes whole frames into the node as an `IOutputStream`, e.g. for `SerializeFarInplace`.
+     *
+     * The first call of a frame takes `ProducerLock()`, and its `Commit` releases it. A writer that
+     * throws before `Commit` leaves the lock taken: `Release()` and the destructor give it back, and the
+     * next `Acquire` reuses the bytes of the uncommitted frame. One stream per thread.
+     */
+    class TFrames final : public IOutputStream {
+    public:
+        TFrames() = default;
+
+        explicit TFrames(TPoolNode& node)
+            : Node_(&node)
+        { }
+
+        ~TFrames() {
+            Release();
+        }
+
+        TFrames(const TFrames&) = delete;
+        TFrames& operator=(const TFrames&) = delete;
+
+        /// The node of the next frames; gives back a lock that a frame of the current one holds
+        void Reset(TPoolNode& node) {
+            Release();
+            Node_ = &node;
+        }
+
+        std::span<char> Acquire(size_t size) override {
+            Lock();
+            return Node_->Acquire(size);
+        }
+
+        void Commit(size_t size) override {
+            Node_->Commit(size);
+            Release();
+        }
+
+        uint64_t Offset() const override {
+            Lock();
+            return Node_->Offset();
+        }
+
+        /// Gives back the lock if a frame holds it
+        void Release() {
+            if (Locked_) {
+                Locked_ = false;
+                Node_->Lock_.unlock();
+            }
+        }
+
+    private:
+        void Lock() const {
+            if (!Locked_) {
+                Node_->Lock_.lock();
+                Locked_ = true;
+            }
+        }
+
+        TPoolNode* Node_ = nullptr;
+        mutable bool Locked_ = false;
+    };
 
     void Send(TEnvelope&& envelope) override {
         std::lock_guard guard(Lock_);
