@@ -904,7 +904,10 @@ public:
     }
 
     // TODO: implement for TFileHandle
+    // Valid only while the socket has no pending operations.
     void Reassign(T* poller) {
+        // The base keeps a poller of its own: Close() and the destructor queue the descriptor there
+        TSocket::Reassign(poller);
         Poller_ = poller;
     }
 
