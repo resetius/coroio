@@ -670,7 +670,8 @@ private:
             }
         }
 
-        // Stream_ holds the lock of the node for the frame, and its Commit releases it
+        // Stream_ holds the lock of the node for the frame, and its Commit releases it: SendFar builds,
+        // sizes and serializes the message under the lock (see TFrameLock)
         IOutputStream* RemoteStream(TActorId recipient) override {
             auto* node = System_.NodeOf(recipient);
             if (!node) {

@@ -20,11 +20,13 @@
 namespace NNet {
 namespace NActors {
 
-/// The producer lock of `TPoolNode`, held for one frame: a header and a copy or a short serialization.
+/// The producer lock of `TPoolNode`, held for one frame. A typed send holds it while it builds the
+/// message from its arguments, sizes and serializes it: send large payloads as blobs of a type with a
+/// payload writer (`TMessagesFactory::RegisterPayloadWriter`), which the writer fills outside the lock.
 // Not std::mutex: glibc's lock and unlock cost 100 instructions per frame on the rpi5 (callgrind,
 // 0 B ping with --threads 1), this one about 10. A waiter spins and yields its thread, never sleeps:
-// a holder preempted inside a frame keeps its waiters spinning until it runs again. Fine for a hold
-// this short; to be measured with Q3, where threads outside the pool send too.
+// a holder preempted inside a frame keeps its waiters spinning until it runs again. Fine for short
+// holds; to be measured with Q3, where threads outside the pool send too.
 class TFrameLock {
 public:
     void lock() noexcept {
