@@ -328,8 +328,9 @@ struct TFuture<void, TLazyDetachedPolicy> {
      *
      * Call it on the thread that runs the loop of `poller`, and let the task end before that loop is destroyed:
      * its exception goes to `poller` only on the thread of this call, by thread id. A task started before the
-     * loop's thread runs aborts on its exception, and one that ends on a new thread that got the id of a
-     * destroyed loop's thread would write into a freed poller.
+     * loop's thread runs aborts if it throws after its first suspension, on the loop's thread (a throw before
+     * it happens inside this call and goes to `poller`), and one that ends on a new thread that got the id
+     * of a destroyed loop's thread would write into a freed poller.
      */
     void Start(TPollerBase* poller) && {
         assert(Coro_);
