@@ -7,6 +7,7 @@
 
 #include <coroio/address.hpp>
 #include <coroio/dns/resolver.hpp>
+#include <coroio/print_failure.hpp>
 #include <coroio/sockutils.hpp>
 
 #include <chrono>
@@ -172,11 +173,10 @@ TFuture<void> ConnectNode(TPoller& poller, TResolver& resolver, const std::funct
             }
             std::printf("Connected to %s\n", hostPort.ToString().c_str());
             co_return;
-        } catch (const std::exception& ex) {
-            std::fprintf(stderr, "Error connecting to %s: %s\n", hostPort.ToString().c_str(), ex.what());
         } catch (...) {
-            // E.g. of the socket factory: it waits for the back-off too, or TPoolNode would retry it at once
-            std::fprintf(stderr, "Error connecting to %s: unknown exception\n", hostPort.ToString().c_str());
+            // Also a non-std exception, e.g. of the socket factory: it waits for the back-off too, or
+            // TPoolNode would retry it at once
+            NDetail::PrintFailure("ConnectNode", ("connecting to " + hostPort.ToString()).c_str(), std::current_exception());
         }
         co_await poller.Sleep(std::chrono::milliseconds(1000));
     }
