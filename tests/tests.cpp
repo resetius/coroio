@@ -1184,8 +1184,15 @@ void test_read_write_full_ssl() {
     ASSERT_EQ(0, memcmp(data.data(), received.data(), data.size()));
 }
 
+// Pausing AcceptHandshake once leaves ReadSome and WriteSome to resume the handshake.
+void PauseFirstClientHello(TSslContext& ctx, bool* paused) {
+    SSL_CTX_set_client_hello_cb(ctx.Ctx, [](SSL*, int*, void* arg) {
+        return std::exchange(*static_cast<bool*>(arg), true) ? SSL_CLIENT_HELLO_SUCCESS : SSL_CLIENT_HELLO_RETRY;
+    }, paused);
+}
+
 template<typename TPoller>
-void test_ssl_handshake_failure_resumes_waiters() {
+void ssl_handshake_failure(bool dropOnError) {
     using TLoop = TLoop<TPoller>;
     using TSocket = typename TPoller::TSocket;
 
@@ -1199,11 +1206,8 @@ void test_ssl_handshake_failure_resumes_waiters() {
 
     TSslContext clientCtx = TSslContext::Client();
     TSslContext serverCtx = TSslContext::ServerFromMem(testMemCert, testMemKey);
-    // Pausing AcceptHandshake once leaves ReadSome and WriteSome to resume the handshake.
     bool paused = false;
-    SSL_CTX_set_client_hello_cb(serverCtx.Ctx, [](SSL*, int*, void* arg) {
-        return std::exchange(*static_cast<bool*>(arg), true) ? SSL_CLIENT_HELLO_SUCCESS : SSL_CLIENT_HELLO_RETRY;
-    }, &paused);
+    PauseFirstClientHello(serverCtx, &paused);
     // The client has no certificate, so the resumed handshake fails.
     SSL_CTX_set_verify(serverCtx.Ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
 
@@ -1214,7 +1218,7 @@ void test_ssl_handshake_failure_resumes_waiters() {
     }(std::move(client), addr, clientCtx);
 
     int failed = 0;
-    TFuture<void> h2 = [](TSocket& server, TSslContext& ctx, int& failed) -> TFuture<void>
+    TFuture<void> h2 = [](TSocket& server, TSslContext& ctx, bool dropOnError, int& failed) -> TFuture<void>
     {
         auto sslServer = TSslSocket(std::move((co_await server.Accept()).value()), ctx);
         try {
@@ -1229,20 +1233,97 @@ void test_ssl_handshake_failure_resumes_waiters() {
         } catch (const std::exception&) {
             failed++;
         }
+        if (dropOnError) {
+            // Destroys the waiting writer and the socket while the waiters are being resumed.
+            co_return;
+        }
         try {
             co_await writer;
         } catch (const std::exception&) {
             failed++;
         }
-    }(socket, serverCtx, failed);
 
-    while (!(h1.done() && h2.done())) {
+        // A later call fails at once, also on a moved socket.
+        auto moved = std::move(sslServer);
+        try {
+            co_await moved.ReadSome(buf, sizeof(buf));
+        } catch (const std::exception&) {
+            failed++;
+        }
+    }(socket, serverCtx, dropOnError, failed);
+
+    const auto deadline = TClock::now() + std::chrono::seconds(5);
+    while (!(h1.done() && h2.done()) && TClock::now() < deadline) {
         loop.Step();
     }
 
+    ASSERT_TRUE(h1.done() && h2.done());
     h2.await_resume();
     ASSERT_TRUE(paused);
-    ASSERT_EQ(2, failed);
+    ASSERT_EQ(dropOnError ? 1 : 3, failed);
+}
+
+template<typename TPoller>
+void test_ssl_handshake_failure_resumes_waiters() {
+    ssl_handshake_failure<TPoller>(false);
+}
+
+template<typename TPoller>
+void test_ssl_handshake_failure_drop_connection() {
+    ssl_handshake_failure<TPoller>(true);
+}
+
+template<typename TPoller>
+void test_ssl_handshake_waiter_reenters() {
+    using TLoop = TLoop<TPoller>;
+    using TSocket = typename TPoller::TSocket;
+
+    int port = GetFreePort();
+    TLoop loop;
+    TAddress addr{"127.0.0.1", port};
+    TSocket socket(loop.Poller(), addr.Domain());
+    socket.Bind(addr);
+    socket.Listen();
+    TSocket client(loop.Poller(), addr.Domain());
+
+    TSslContext clientCtx = TSslContext::Client();
+    TSslContext serverCtx = TSslContext::ServerFromMem(testMemCert, testMemKey);
+    bool paused = false;
+    PauseFirstClientHello(serverCtx, &paused);
+
+    TFuture<void> h1 = [](TSocket&& client, TAddress& addr, TSslContext& ctx) -> TFuture<void>
+    {
+        auto sslClient = TSslSocket(std::move(client), ctx);
+        co_await sslClient.Connect(addr);
+        char ch = 0;
+        co_await TByteReader(sslClient).Read(&ch, 1);
+        co_await TByteWriter(sslClient).Write(&ch, 1);
+    }(std::move(client), addr, clientCtx);
+
+    char echo = 0;
+    TFuture<void> h2 = [](TSocket& server, TSslContext& ctx, char& echo) -> TFuture<void>
+    {
+        auto sslServer = TSslSocket(std::move((co_await server.Accept()).value()), ctx);
+        try {
+            co_await sslServer.AcceptHandshake();
+        } catch (const std::exception&) { }
+
+        // On readiness pollers WriteSome completes inside its resume by the handshake,
+        // so the read enters WaitHandshake again while the waiters are being resumed.
+        co_await sslServer.WriteSome("k", 1);
+        co_await TByteReader(sslServer).Read(&echo, 1);
+    }(socket, serverCtx, echo);
+
+    const auto deadline = TClock::now() + std::chrono::seconds(5);
+    while (!(h1.done() && h2.done()) && TClock::now() < deadline) {
+        loop.Step();
+    }
+
+    ASSERT_TRUE(h1.done() && h2.done());
+    h1.await_resume();
+    h2.await_resume();
+    ASSERT_TRUE(paused);
+    ASSERT_EQ('k', echo);
 }
 #endif // HAVE_OPENSSL
 
@@ -4541,6 +4622,8 @@ int main(int argc, char* argv[]) {
 #ifdef HAVE_OPENSSL
     ADD_TEST(my_unit_poller, test_read_write_full_ssl);
     ADD_TEST(my_unit_poller, test_ssl_handshake_failure_resumes_waiters);
+    ADD_TEST(my_unit_poller, test_ssl_handshake_failure_drop_connection);
+    ADD_TEST(my_unit_poller, test_ssl_handshake_waiter_reenters);
 #endif
 #endif
     ADD_TEST(my_unit_test2, test_resolver, TSelect, TPoll);
