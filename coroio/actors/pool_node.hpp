@@ -3,19 +3,14 @@
 #ifndef _WIN32
 
 #include "node.hpp"
-#include "output_buffer.hpp"
 
 #include <coroio/loop_pool.hpp>
 
 #include <atomic>
 #include <cassert>
-#include <chrono>
 #include <coroutine>
 #include <functional>
-#include <mutex>
 #include <thread>
-#include <utility>
-#include <vector>
 
 namespace NNet {
 namespace NActors {
@@ -54,29 +49,49 @@ private:
     std::atomic<bool> Locked_ = false;
 };
 
+/// How `Drain` wakes the writer of a `TPoolNode`: on its home loop at once, from another thread by a
+/// post to the home loop.
+template<typename TPoller>
+class TPoolWake {
+public:
+    TPoolWake(TLoopPool<TPoller>& pool, size_t home)
+        : Pool_(pool)
+        , Home_(home)
+    { }
+
+    /// See `TDirectWake::Schedule`. Any thread.
+    bool Schedule() noexcept {
+        return !Scheduled_.exchange(true, std::memory_order_acq_rel);
+    }
+
+    /// See `TDirectWake::Idle`. Under the lock: a producer that commits later finds the flag clear in its Drain.
+    void Idle() noexcept {
+        Scheduled_.store(false, std::memory_order_release);
+    }
+
+    /// Not from a thread started after the home loop has been joined: it may get the id of the loop's
+    /// thread and would run the writer off the loop.
+    void Wake(std::coroutine_handle<> writer) {
+        if (Pool_.OnThisThread(Home_)) {
+            writer.resume();
+        } else {
+            Pool_.Post(Home_, writer);
+        }
+    }
+
+private:
+    TLoopPool<TPoller>& Pool_;
+    const size_t Home_;
+    // Set while the writer runs or is woken; clear while it waits for Drain
+    std::atomic<bool> Scheduled_ = false;
+};
+
 /**
  * @brief `INode` of a `TLoopPool`: any thread writes frames, and the socket is written on one loop of the pool.
  *
- * The node has two sides:
- *
- * - **Producer side** — any thread, under `ProducerLock()`. `Send` takes the lock itself; a writer of
- *   one frame (`SerializeFarInplace`) holds it across `Offset`, `Acquire` and `Commit`. Frames go
- *   into one growing buffer, as with `TNode`.
- * - **Writer** — a coroutine on the home loop of the node. It connects, takes all committed frames at
- *   once (two buffers swap under the lock), writes the deferred payloads into their frames and the
- *   bytes to the socket, and looks again. It sleeps when there is nothing to write.
- *
- * `Drain` (any thread) wakes the writer: on the home loop it runs at once, from another thread it is
- * posted to the home loop. Like `TNode`, the node connects at the first `StartConnect` or `Drain`,
- * and committed frames go out with the next write.
- *
- * The byte stream is the one `TNode` writes: reconnects with a 1 s back-off, a failed write drops the
- * frames being written, and a reconnected stream starts with a filler frame once a frame with
- * `PayloadAlignment` has been written (see `WriteFiller`).
- *
- * `Send` defers the serialization of a Near object of a type registered with
- * `TMessagesFactory::RegisterPayloadWriter`: it frames the object with a hole for its payload, and
- * the writer fills the hole with `SerializeTo` on the home loop and destroys the object there.
+ * A `TBasicNode` whose producer side is under `ProducerLock()` and whose writer runs on the home loop of
+ * the node. `Drain` (any thread) wakes the writer: on the home loop it runs at once, from another thread
+ * it is posted to the home loop.
  *
  * @code
  * TLoopPool<TDefaultPoller> pool(3);
@@ -97,7 +112,7 @@ private:
  *       must belong to the poller of the home loop.
  */
 template<typename TPoller>
-class TPoolNode final : public INode {
+class TPoolNode final : public TBasicNode<TPoller, TFrameLock, TPoolWake<TPoller>> {
 public:
     using TSocket = typename TPoller::TSocket;
 
@@ -111,31 +126,15 @@ public:
      */
     TPoolNode(TLoopPool<TPoller>& pool, size_t home, TMessagesFactory& factory, TResolver& resolver,
         const std::function<TSocket(const TAddress&)>& socketFactory, const THostPort& hostPort)
-        : Pool_(pool)
-        , Home_(home)
-        , Poller_(pool.Poller(home))
-        , Factory_(factory)
-        , Resolver_(resolver)
-        , SocketFactory_(socketFactory)
-        , HostPort_(hostPort)
-        , Writer_(Write())
+        : TBasicNode<TPoller, TFrameLock, TPoolWake<TPoller>>(pool.Poller(home), factory, resolver, socketFactory, hostPort, pool, home)
     { }
-
-    /// Destroys the writer first: a pending write reads `Sending_` and a pending connect uses
-    /// `Socket_`, see `~TNode`.
-    ~TPoolNode() {
-        Writer_ = TFuture<void>();
-    }
-
-    TPoolNode(const TPoolNode&) = delete;
-    TPoolNode& operator=(const TPoolNode&) = delete;
 
     /// The lock of the producer side, held across `Offset`, `Acquire` and `Commit` of one frame: by
     /// `TFrames::Begin`, or by a `std::lock_guard` around one `SerializeFarInplace`. Call neither `Send`
     /// nor `Drain` while holding it: on the home loop `Drain` runs the writer at once, which then waits
     /// for this lock forever.
     TFrameLock& ProducerLock() {
-        return Lock_;
+        return this->Lock_;
     }
 
     /**
@@ -193,140 +192,6 @@ public:
         TPoolNode* Node_ = nullptr;
         bool Locked_ = false;
     };
-
-    void Send(TEnvelope&& envelope) override {
-        std::lock_guard guard(Lock_);
-        FrameEnvelope(*this, Factory_, std::move(envelope), Committed_, &Deferred_);
-    }
-
-    std::span<char> Acquire(size_t size) override {
-        Output_.Reserve(Committed_, Committed_ + size);
-        const std::span<char> buf(Output_.Data() + Committed_, size);
-        PoisonAcquired(buf);
-        return buf;
-    }
-
-    void Commit(size_t size) override {
-        Committed_ += size;
-    }
-
-    uint64_t Offset() const override {
-        // Only writers of aligned frames ask for the offset, so the unaligned path stays as is
-        WroteAligned_ = true;
-        return SentBytes_ + Committed_;
-    }
-
-    /// Any thread. The writer connects before it looks for frames.
-    void StartConnect() override {
-        Drain();
-    }
-
-    /// Any thread that existed while the home loop ran, not under `ProducerLock()`. Not from a thread
-    /// started after the home loop has been joined: it may get the id of the loop's thread and would
-    /// run the writer off the loop.
-    void Drain() override {
-        // One wake per sleep of the writer, see Write
-        if (Scheduled_.exchange(true, std::memory_order_acq_rel)) {
-            return;
-        }
-        if (Pool_.OnThisThread(Home_)) {
-            Writer_.raw().resume();
-        } else {
-            Pool_.Post(Home_, Writer_.raw());
-        }
-    }
-
-    THostPort GetHostPort() const override {
-        return HostPort_;
-    }
-
-private:
-    // Home loop. Starts in the constructor and sleeps until the first StartConnect or Drain.
-    // Drain resumes each of its waits exactly once.
-    TFuture<void> Write() {
-        co_await std::suspend_always{};
-        TYieldClock yieldClock;
-        while (true) {
-            // Catches everything: Drain resumes the writer without checking done(), so it must not end
-            try {
-                if (!Connected_) {
-                    uint64_t offset = 0;
-                    {
-                        std::lock_guard guard(Lock_);
-                        // Without aligned frames the new stream starts at 0 with no filler, as with TNode
-                        if (!WroteAligned_) {
-                            SentBytes_ = 0;
-                        }
-                        offset = SentBytes_;
-                    }
-                    co_await ConnectNode(Poller_, Resolver_, SocketFactory_, HostPort_, Socket_, offset);
-                    Connected_ = true;
-                }
-                size_t size = 0;
-                {
-                    std::lock_guard guard(Lock_);
-                    size = std::exchange(Committed_, 0);
-                    if (size == 0) {
-                        // Under the lock: a producer that commits later finds the flag clear in its Drain
-                        Scheduled_.store(false, std::memory_order_release);
-                    } else {
-                        Sending_.Swap(Output_);
-                        SendingDeferred_.swap(Deferred_);
-                        // Counted before the write: a failed write drops these frames, as in TNode
-                        SentBytes_ += size;
-                    }
-                }
-                if (size == 0) {
-                    // The loop runs its other coroutines while the writer waits for a Drain
-                    co_await std::suspend_always{};
-                    yieldClock.Restart();
-                    continue;
-                }
-                WritePayloads(Sending_.Data(), SendingDeferred_);
-                co_await TByteWriter(Socket_).Write(Sending_.Data(), size);
-                // A write that does not block does not suspend: without this producers on other loops would
-                // keep this loop from its other coroutines. Yield() lets the poller poll first, also when the
-                // timers resumed the writer: ProcessTimers keeps a timer added in its round for the next (#244).
-                if (yieldClock.Due()) {
-                    co_await Poller_.Yield();
-                    yieldClock.Restart();
-                }
-            } catch (...) {
-                NDetail::PrintFailure("TPoolNode", "draining", std::current_exception());
-                Connected_ = false;
-            }
-        }
-    }
-
-    TLoopPool<TPoller>& Pool_;
-    const size_t Home_;
-    TPoller& Poller_;
-    TMessagesFactory& Factory_;
-    TResolver& Resolver_;
-    std::function<TSocket(TAddress&)> SocketFactory_;
-    THostPort HostPort_;
-
-    // Set while the writer runs or is woken; clear while it waits for Drain
-    std::atomic<bool> Scheduled_ = false;
-
-    // Producer side, under Lock_
-    TFrameLock Lock_;
-    // Not zero-filled: every byte below Committed_ is written before it is sent, the payload holes by the writer
-    TOutputBuffer Output_;
-    size_t Committed_ = 0;
-    std::vector<TDeferredPayload> Deferred_;
-    // Frame bytes handed to sockets, without the filler, see TNode::SentBytes
-    uint64_t SentBytes_ = 0;
-    // Set by Offset(): from then on a reconnect keeps SentBytes_ and writes a filler
-    mutable bool WroteAligned_ = false;
-
-    // Writer side, home loop only
-    bool Connected_ = false;
-    TSocket Socket_;
-    TOutputBuffer Sending_;
-    std::vector<TDeferredPayload> SendingDeferred_;
-    // Last: it starts in the constructor and is destroyed first
-    TFuture<void> Writer_;
 };
 
 } // namespace NActors

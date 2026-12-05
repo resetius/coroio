@@ -314,7 +314,9 @@ std::function<typename TPoller::TSocket(const TAddress&)> SocketFactory(TPoller&
 }
 
 // A setup holds the node: `Node`, `Frames()` (where the test thread writes whole frames) and `Stop()`
-// (stops the threads of the node). TNode on the loop of the test thread is the reference.
+// (stops the threads of the node). TNode runs on the loop of the test thread: the same TBasicNode
+// with no lock and a direct wake, so comparing the two checks the policies; CheckStream and the
+// filler asserts check the stream itself.
 template<typename TPoller>
 struct TPlainSetup {
     TPlainSetup(TLoop<TPoller>& loop, TMessagesFactory& factory, int port)
@@ -841,7 +843,7 @@ static void ParseWire(const std::string& wire, size_t& pos, std::vector<TWireFra
 
 } // namespace
 
-// TPoolNode writes the bytes TNode writes for the same calls.
+// The lock and wake of TPoolNode do not change the bytes: the same calls write what TNode writes.
 template<typename TPoller>
 void test_pool_node_stream_equals_node() {
     std::string plain;
