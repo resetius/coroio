@@ -1122,6 +1122,104 @@ void test_resolve_bad_name() {
     ASSERT_TRUE(!!ex);
 }
 
+#ifndef _WIN32
+namespace {
+
+// A nameserver on 127.0.0.1 served by the test thread: answers every query with 10.1.2.3
+class TFakeNameserver {
+public:
+    explicit TFakeNameserver(int port) {
+        Fd_ = socket(AF_INET, SOCK_DGRAM, 0);
+        TAddress addr{"127.0.0.1", port};
+        auto [raw, len] = addr.RawAddr();
+        sockaddr_in bound{};
+        socklen_t boundLen = sizeof(bound);
+        if (Fd_ < 0 || bind(Fd_, raw, len) != 0
+            || getsockname(Fd_, reinterpret_cast<sockaddr*>(&bound), &boundLen) != 0
+            || fcntl(Fd_, F_SETFL, O_NONBLOCK) != 0)
+        {
+            throw std::system_error(errno, std::generic_category(), "nameserver");
+        }
+        Port_ = ntohs(bound.sin_port);
+    }
+
+    ~TFakeNameserver() {
+        close(Fd_);
+    }
+
+    int Port() const {
+        return Port_;
+    }
+
+    // Answers the queries that have arrived
+    void Serve() {
+        // The question as asked, flagged as a response without error, and one A record for its name
+        const unsigned char answer[] = {0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 1, 2, 3};
+        char buf[512];
+        sockaddr_storage from{};
+        socklen_t fromLen = sizeof(from);
+        ssize_t size;
+        while ((size = recvfrom(Fd_, buf, sizeof(buf) - sizeof(answer), 0, reinterpret_cast<sockaddr*>(&from), &fromLen)) > 12) {
+            buf[2] = static_cast<char>(0x81);
+            buf[3] = static_cast<char>(0x80);
+            buf[7] = 1;
+            std::memcpy(buf + size, answer, sizeof(answer));
+            sendto(Fd_, buf, size + sizeof(answer), 0, reinterpret_cast<sockaddr*>(&from), fromLen);
+            fromLen = sizeof(from);
+        }
+    }
+
+private:
+    int Fd_ = -1;
+    int Port_ = 0;
+};
+
+} // namespace
+
+// Refused queries (ICMP port unreachable) time out and stop neither the sender nor the receiver:
+// once a nameserver listens on the port, the next query is answered
+template<typename TPoller>
+void test_resolver_survives_refused_query() {
+    TLoop<TPoller> loop;
+    int port = 0;
+    {
+        TFakeNameserver probe(0);
+        port = probe.Port();
+    }
+    TResolver resolver(TAddress{"127.0.0.1", port}, loop.Poller());
+    auto resolve = [](TResolver& resolver, std::string name, std::string& outcome) -> TFuture<void> {
+        try {
+            auto addresses = co_await resolver.Resolve(name);
+            outcome = addresses.size() == 1 ? addresses[0].ToString() : std::to_string(addresses.size()) + " addresses";
+        } catch (const std::exception& ex) {
+            outcome = ex.what();
+        }
+    };
+
+    // Back to back, without a step of the loop: on Linux the refusal of the first query is reported
+    // to the write of the second, and the refusal of the third to a read
+    std::string first, second, third;
+    TFuture<void> firstQuery = resolve(resolver, "first.test", first);
+    TFuture<void> secondQuery = resolve(resolver, "second.test", second);
+    TFuture<void> thirdQuery = resolve(resolver, "third.test", third);
+    while (!firstQuery.done() || !secondQuery.done() || !thirdQuery.done()) {
+        loop.Step();
+    }
+    ASSERT_EQ(first, "Timeout");
+    ASSERT_EQ(second, "Timeout");
+    ASSERT_EQ(third, "Timeout");
+
+    TFakeNameserver nameserver(port);
+    std::string answered;
+    TFuture<void> answeredQuery = resolve(resolver, "answered.test", answered);
+    while (!answeredQuery.done()) {
+        loop.Step();
+        nameserver.Serve();
+    }
+    ASSERT_EQ(answered, "10.1.2.3:0");
+}
+#endif
+
 #ifdef HAVE_OPENSSL
 template<typename TPoller>
 void test_read_write_full_ssl() {
@@ -4477,6 +4575,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(my_unit_poller, test_all_simultaneous);
     ADD_TEST(my_unit_poller, test_any_pending_loser);
     ADD_TEST(my_unit_poller, test_accept_reset_connection);
+    ADD_TEST(my_unit_poller, test_resolver_survives_refused_query);
 #ifdef HAVE_OPENSSL
     ADD_TEST(my_unit_poller, test_read_write_full_ssl);
 #endif

@@ -2,10 +2,13 @@
 #include <coroio/socket.hpp>
 #include <coroio/sockutils.hpp>
 #include <coroio/promises.hpp>
+#include <coroio/print_failure.hpp>
 #ifdef __linux__
 #include <coroio/backends/uring.hpp>
 #endif
+#include <cerrno>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <fstream>
 
@@ -152,6 +155,31 @@ void ParsePacket(uint16_t* xid, std::vector<TAddress>& addresses, char* buf, ssi
     }
 }
 
+// Prints the socket error being handled; true if the task may go on. Only an error of one datagram,
+// e.g. the ICMP port unreachable of an earlier query, is reported once and leaves the socket usable.
+// Another one may persist: every backend throws it before suspending, so the receiver would spin.
+bool ReportSocketError(const std::system_error& ex, const std::string& where) {
+    NDetail::PrintFailure("TResolver", where.c_str(), std::current_exception());
+    switch (ex.code().value()) {
+#ifdef _WIN32
+    // How Windows reports the ICMP errors of UDP datagrams
+    case WSAECONNRESET:
+    case WSAENETRESET:
+    case WSAEHOSTUNREACH:
+    case WSAENETUNREACH:
+#else
+    case ECONNREFUSED:
+    case EHOSTUNREACH:
+    case ENETUNREACH:
+    case EHOSTDOWN:
+    case ENETDOWN:
+#endif
+        return true;
+    default:
+        return false;
+    }
+}
+
 } // namespace
 
 TResolvConf::TResolvConf(const std::string& fn)
@@ -200,7 +228,14 @@ TFuture<void> TResolver::SenderTask() {
         Inflight[Xid] = req;
         CreatePacket(req.Name, req.Type, buf, &len, Xid);
         Xid = 1 + (Xid + 1) % 65535;
-        co_await TByteWriter(Socket).Write(buf, len);
+        try {
+            co_await TByteWriter(Socket).Write(buf, len);
+        } catch (const std::system_error& ex) {
+            // The request is not sent and times out
+            if (!ReportSocketError(ex, "sending to " + DnsAddr.ToString())) {
+                throw;
+            }
+        }
     }
     co_return;
 }
@@ -232,7 +267,16 @@ void TResolver::ResumeWaiters(TResolveResult&& result, const TResolveRequest& re
 TFuture<void> TResolver::ReceiverTask() {
     char buf[512];
     while (true) {
-        auto size = co_await Socket.ReadSome(buf, sizeof(buf));
+        ssize_t size = 0;
+        try {
+            size = co_await Socket.ReadSome(buf, sizeof(buf));
+        } catch (const std::system_error& ex) {
+            // The query the error belongs to times out
+            if (!ReportSocketError(ex, "reading from " + DnsAddr.ToString())) {
+                throw;
+            }
+            continue;
+        }
         if (size < 0) {
             continue;
         }
