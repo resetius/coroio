@@ -8,8 +8,10 @@
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 
+#include <exception>
 #include <stdexcept>
 #include <functional>
+#include <vector>
 
 #include "base.hpp"
 #include "corochain.hpp"
@@ -140,9 +142,13 @@ public:
             Rbio = other.Rbio;
             Wbio = other.Wbio;
             Handshake = other.Handshake;
+            HandshakeDone = other.HandshakeDone;
+            HandshakeError = other.HandshakeError;
             other.Ssl = nullptr;
             other.Rbio = other.Wbio = nullptr;
             other.Handshake = nullptr;
+            other.HandshakeDone = false;
+            other.HandshakeError = nullptr;
         }
         return *this;
     }
@@ -155,6 +161,10 @@ public:
     /// Frees the SSL instance, associated BIOs, and any in-progress handshake coroutine.
     ~TSslSocket()
     {
+        // Pending waiters are abandoned, like the operations of a closed TSocket.
+        for (auto* w : Waiters) {
+            w->Registered = false;
+        }
         if (Ssl) { SSL_free(Ssl); }
         if (Handshake) { Handshake.destroy(); }
     }
@@ -221,9 +231,9 @@ public:
     /**
      * @brief Reads up to `size` decrypted bytes into `data`.
      *
-     * Waits for the handshake to complete if it hasn't yet. Returns bytes read
-     * (>0), `0` on clean TLS shutdown, or a negative value on transient error.
-     * Throws `std::runtime_error` on fatal TLS errors.
+     * Waits for the handshake to complete if it hasn't yet and rethrows its
+     * failure. Returns bytes read (>0), `0` on clean TLS shutdown, or a negative
+     * value on transient error. Throws `std::runtime_error` on fatal TLS errors.
      */
     TFuture<ssize_t> ReadSome(void* data, size_t size) {
         co_await WaitHandshake();
@@ -246,9 +256,9 @@ public:
     /**
      * @brief Encrypts and sends all `size` bytes from `data`.
      *
-     * Waits for the handshake to complete if it hasn't yet. Returns `size` on
-     * success (all bytes are always written). Throws `std::runtime_error` on
-     * TLS error or connection close.
+     * Waits for the handshake to complete if it hasn't yet and rethrows its
+     * failure. Returns `size` on success (all bytes are always written). Throws
+     * `std::runtime_error` on TLS error or connection close.
      */
     TFuture<ssize_t> WriteSome(const void* data, size_t size) {
         co_await WaitHandshake();
@@ -329,11 +339,6 @@ private:
             Ctx->LogFunc("SSL Handshake established\n");
         }
 
-        for (auto w : Waiters) {
-            w.resume();
-        }
-        Waiters.clear();
-
         co_return;
     }
 
@@ -343,32 +348,88 @@ private:
     }
 
     TVoidSuspendedTask RunHandshake() {
-        // TODO: catch exception
-        co_await DoHandshake();
-        co_return;
-    }
-
-    auto WaitHandshake() {
-        if (!SSL_is_init_finished(Ssl) && !Handshake) {
-            StartHandshake();
+        try {
+            co_await DoHandshake();
+        } catch (...) {
+            // Nobody awaits this task: the waiters rethrow the error instead.
+            HandshakeError = std::current_exception();
         }
-        struct TAwaitable {
-            bool await_ready() {
-                return !handshake || handshake.done();
+        HandshakeDone = true;
+
+        // A waiter may destroy the socket and this frame with it, so resume them
+        // from a suspended frame that never resumes; ~TSslSocket destroys it.
+        struct TResumeWaiters {
+            ~TResumeWaiters() {
+                if (Alive) {
+                    *Alive = false;
+                }
             }
 
-            void await_suspend(std::coroutine_handle<> h) {
-                waiters->push_back(h);
+            bool await_ready() {
+                return false;
+            }
+
+            void await_suspend(std::coroutine_handle<>) {
+                // ~TResumeWaiters clears alive once a waiter destroys the socket.
+                bool alive = true;
+                Alive = &alive;
+                while (alive && !Socket->Waiters.empty()) {
+                    auto* w = Socket->Waiters.front();
+                    Socket->Waiters.erase(Socket->Waiters.begin());
+                    w->Registered = false;
+                    w->Error = Socket->HandshakeError;
+                    w->Handle.resume();
+                }
+                if (alive) {
+                    Alive = nullptr;
+                }
             }
 
             void await_resume() { }
 
-            std::coroutine_handle<> handshake;
-            std::vector<std::coroutine_handle<>>* waiters;
+            TSslSocket* Socket;
+            bool* Alive = nullptr;
         };
+        co_await TResumeWaiters { this };
+    }
 
-        return TAwaitable { Handshake, &Waiters };
+    // Registered in Waiters while suspended; unregisters itself if destroyed first.
+    struct TWaiter {
+        ~TWaiter() {
+            if (Registered) {
+                std::erase(Socket->Waiters, this);
+            }
+        }
+
+        bool await_ready() {
+            Error = Socket->HandshakeError;
+            return !Socket->Handshake || Socket->HandshakeDone;
+        }
+
+        void await_suspend(std::coroutine_handle<> h) {
+            Handle = h;
+            Registered = true;
+            Socket->Waiters.push_back(this);
+        }
+
+        void await_resume() {
+            if (Error) {
+                std::rethrow_exception(Error);
+            }
+        }
+
+        TSslSocket* Socket;
+        std::coroutine_handle<> Handle = {};
+        std::exception_ptr Error = {};
+        bool Registered = false;
     };
+
+    TWaiter WaitHandshake() {
+        if (!SSL_is_init_finished(Ssl) && !Handshake) {
+            StartHandshake();
+        }
+        return TWaiter { this };
+    }
 
     void LogState() {
         if (!Ctx->LogFunc) return;
@@ -395,7 +456,9 @@ private:
     const char* LastState = nullptr;
 
     std::coroutine_handle<> Handshake;
-    std::vector<std::coroutine_handle<>> Waiters;
+    bool HandshakeDone = false;
+    std::exception_ptr HandshakeError;
+    std::vector<TWaiter*> Waiters;
 };
 
 } // namespace NNet
