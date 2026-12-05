@@ -42,12 +42,12 @@ All networking types are obtained as `TPoller::TSocket` / `TPoller::TFileHandle`
 ## Coroutine types
 
 ```
-TVoidTask           fire-and-forget   cannot be co_await-ed, self-destructs, swallows exceptions
+TVoidTask           fire-and-forget   cannot be co_await-ed, self-destructs, aborts on an exception
 TFuture<void>       owned task        can be co_await-ed, propagates exceptions, RAII handle lifetime
 TFuture<T>          owned task        same + carries a return value of type T
 ```
 
-**`TVoidTask`** — detached coroutine. The caller does not own it; it runs independently and destroys itself on completion. Exceptions are silently dropped. Use for spawned handlers that outlive their creator (e.g. per-connection tasks in an accept loop).
+**`TVoidTask`** — detached coroutine. The caller does not own it; it runs independently and destroys itself on completion. An exception that leaves it prints its message and aborts the process, so catch the expected errors inside it. Use for spawned handlers that outlive their creator (e.g. per-connection tasks in an accept loop).
 
 **`TFuture<T>`** — owned coroutine. The caller holds the handle. `co_await future` suspends the caller until the coroutine finishes, then returns `T` (or rethrows a stored exception). `future.done()` polls completion without suspending. The handle is destroyed in `~TFuture`.
 
@@ -57,7 +57,7 @@ TVoidTask handle_connection(TSocket sock) {
     char buf[4096]; ssize_t n;
     while ((n = co_await sock.ReadSome(buf, sizeof(buf))) > 0)
         co_await sock.WriteSome(buf, n);
-    // exceptions here are swallowed
+    // an exception here aborts the process
 }
 
 // TFuture<T>: await the result

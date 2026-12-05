@@ -1,8 +1,22 @@
 #pragma once
 #include <cassert>
 #include <coroutine>
+#include <cstdlib>
+#include <exception>
+
+#include "print_failure.hpp"
 
 namespace NNet {
+
+namespace NDetail {
+
+// For the exception being handled in a detached coroutine that has no loop to report it to
+[[noreturn]] inline void AbortDetached(const char* who) noexcept {
+    PrintFailure(who, "a detached coroutine", std::current_exception());
+    std::abort();
+}
+
+} // namespace NDetail
 
 struct TVoidPromise;
 
@@ -10,7 +24,10 @@ struct TVoidPromise;
  * @brief Fire-and-forget coroutine handle.
  *
  * Cannot be `co_await`-ed. Self-destructs on completion (`final_suspend →
- * suspend_never`). Unhandled exceptions are silently swallowed.
+ * suspend_never`). An exception that leaves it is printed and aborts the process:
+ * nobody waits for the task, and the program may not work without it. Catch the
+ * errors it expects inside it, as below. A task of a `TLoopThread` or `TLoopPool`
+ * goes through their `Submit` instead: its exception ends that loop.
  *
  * Use for detached tasks that outlive their caller — e.g. per-connection
  * handlers spawned inside an accept loop.
@@ -18,8 +35,12 @@ struct TVoidPromise;
  * @code
  * TVoidTask handle_client(TSocket sock) {
  *     char buf[4096]; ssize_t n;
- *     while ((n = co_await sock.ReadSome(buf, sizeof(buf))) > 0)
- *         co_await sock.WriteSome(buf, n);
+ *     try {
+ *         while ((n = co_await sock.ReadSome(buf, sizeof(buf))) > 0)
+ *             co_await sock.WriteSome(buf, n);
+ *     } catch (const std::system_error&) {
+ *         // the peer reset the connection
+ *     }
  * }
  * @endcode
  */
@@ -34,7 +55,9 @@ struct TVoidPromise
     std::suspend_never initial_suspend() { return {}; }
     std::suspend_never final_suspend() noexcept { return {}; }
     void return_void() {}
-    void unhandled_exception() {}
+    void unhandled_exception() noexcept {
+        NDetail::AbortDetached("TVoidTask");
+    }
 };
 
 template<typename PollerType>
@@ -65,6 +88,7 @@ struct TVoidSuspendedPromise;
  *
  * Used internally where the caller needs to manually destroy the coroutine
  * after it completes. Not for general use — prefer TVoidTask or TFuture<void>.
+ * An exception that leaves it aborts the process, as with TVoidTask.
  */
 struct TVoidSuspendedTask : std::coroutine_handle<TVoidSuspendedPromise>
 {
@@ -77,7 +101,9 @@ struct TVoidSuspendedPromise
     std::suspend_never initial_suspend() { return {}; }
     std::suspend_always final_suspend() noexcept { return {}; }
     void return_void() {}
-    void unhandled_exception() {}
+    void unhandled_exception() noexcept {
+        NDetail::AbortDetached("TVoidSuspendedTask");
+    }
 };
 
 /**

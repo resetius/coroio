@@ -51,8 +51,9 @@ namespace NNet {
  * destroyed, and only then does a peer see the end of its stream.
  *
  * An exception that ends the loop (a poller throws `std::system_error` when its
- * system call fails, or one leaves the `resume()` of a coroutine on the loop, also of a
- * handle of `Post`) does not terminate the process: `Join()` rethrows it.
+ * system call fails, one leaves the `resume()` of a coroutine on the loop, also of a
+ * handle of `Post`, or one leaves a task of `Submit`) does not terminate the process:
+ * `Join()` rethrows it.
  * An owner that must learn of it at once, not at `Join()`, passes a failure hook to `Start()`.
  *
  * @tparam TPoller Polling backend; any POSIX poller.
@@ -155,6 +156,9 @@ public:
      *
      * Tasks and handles of `Post` run in the order each thread passed them. A task that
      * has not started when the TLoopThread is destroyed is destroyed with it.
+     *
+     * An exception that leaves the task ends the loop at the end of that step, see
+     * `TLoop::Step()`. A task that moved to another thread and throws there aborts the process.
      */
     void Submit(TFuture<void, TLazyDetachedPolicy>&& task) {
         Inbox_.Push(TWork(std::move(task)));
