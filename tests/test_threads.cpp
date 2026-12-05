@@ -1105,35 +1105,24 @@ void test_loop_thread_submit_failure_skips_resumer() {
 
 namespace {
 
-TVoidTask ThrowDetached() {
-    throw std::runtime_error("detached task failed");
-    co_return;
-}
-
-// Throws on this thread, or after it has moved to `other`
-TFuture<void, TLazyDetachedPolicy> ThrowLazy(TLoopThread<TSelect>* other) {
-    if (other) {
-        co_await TSwitchTo<TSelect>{*other};
-    }
-    throw std::runtime_error("lazy task failed");
+TFuture<void, TLazyDetachedPolicy> ThrowAfterMove(TLoopThread<TSelect>& other) {
+    co_await TSwitchTo<TSelect>{other};
+    throw std::runtime_error("moved task failed");
 }
 
 } // namespace
 
-// A detached coroutine with no loop to report to prints its exception and aborts the process: a TVoidTask,
-// a lazy task started without a poller, and a submitted task that throws on the thread of another loop
-void test_detached_coroutine_aborts_on_exception() {
+// A submitted task that throws on the thread of another loop has no loop to report to: it aborts the process
+void test_moved_task_aborts_on_exception() {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_DEATH(ThrowDetached(), "TVoidTask: a detached coroutine threw: detached task failed");
-    EXPECT_DEATH(ThrowLazy(nullptr).Start(nullptr), "TLazyDetachedPolicy: a detached coroutine threw: lazy task failed");
     EXPECT_DEATH({
         TLoopThread<TSelect> home;
         TLoopThread<TSelect> other;
-        home.Submit(ThrowLazy(&other));
+        home.Submit(ThrowAfterMove(other));
         other.Start();
         home.Start();
         std::this_thread::sleep_for(std::chrono::seconds(10));
-    }, "TLazyDetachedPolicy: a detached coroutine threw: lazy task failed");
+    }, "TLazyDetachedPolicy: a detached coroutine threw: moved task failed");
 }
 
 // By default a failed loop stops the process: the other loops would serve on without it
@@ -1148,6 +1137,28 @@ void test_loop_pool_aborts_on_failure_by_default() {
 }
 
 #endif // _WIN32
+
+namespace {
+
+TVoidTask ThrowDetached() {
+    throw std::runtime_error("detached task failed");
+    co_return;
+}
+
+TFuture<void, TLazyDetachedPolicy> ThrowLazy() {
+    throw std::runtime_error("lazy task failed");
+    co_return;
+}
+
+} // namespace
+
+// A detached coroutine with no loop to report to prints its exception and aborts the process:
+// a TVoidTask, and a lazy task started without a poller
+void test_detached_coroutine_aborts_on_exception() {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(ThrowDetached(), "TVoidTask: a detached coroutine threw: detached task failed");
+    EXPECT_DEATH(ThrowLazy().Start(nullptr), "TLazyDetachedPolicy: a detached coroutine threw: lazy task failed");
+}
 
 void test_run_queue_fifo_and_capacity() {
     TRunQueue queue;
@@ -1281,6 +1292,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(unit_test, test_run_queue_fifo_and_capacity);
     ADD_TEST(unit_test, test_run_queue_steals_older_half);
     ADD_TEST(unit_test, test_run_queue_steal_race);
+    ADD_TEST(unit_test, test_detached_coroutine_aborts_on_exception);
 #ifndef _WIN32
     ADD_TEST(my_unit_poller, test_loop_thread_runs_coroutines);
     ADD_TEST(my_unit_poller, test_loop_thread_stop);
@@ -1298,7 +1310,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(unit_test, test_loop_pool_submit_failure_calls_hook);
     ADD_TEST(unit_test, test_loop_pool_submit_failure_calls_hook_from_poller);
     ADD_TEST(unit_test, test_loop_thread_submit_failure_skips_resumer);
-    ADD_TEST(unit_test, test_detached_coroutine_aborts_on_exception);
+    ADD_TEST(unit_test, test_moved_task_aborts_on_exception);
 #endif
 
     return RUN_ALL_TESTS();

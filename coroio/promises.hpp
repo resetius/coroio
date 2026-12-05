@@ -1,22 +1,11 @@
 #pragma once
 #include <cassert>
 #include <coroutine>
-#include <cstdlib>
 #include <exception>
 
 #include "print_failure.hpp"
 
 namespace NNet {
-
-namespace NDetail {
-
-// For the exception being handled in a detached coroutine that has no loop to report it to
-[[noreturn]] inline void AbortDetached(const char* who) noexcept {
-    PrintFailure(who, "a detached coroutine", std::current_exception());
-    std::abort();
-}
-
-} // namespace NDetail
 
 struct TVoidPromise;
 
@@ -56,7 +45,7 @@ struct TVoidPromise
     std::suspend_never final_suspend() noexcept { return {}; }
     void return_void() {}
     void unhandled_exception() noexcept {
-        NDetail::AbortDetached("TVoidTask");
+        NDetail::PrintFailureAndAbort("TVoidTask", "a detached coroutine", std::current_exception());
     }
 };
 
@@ -102,7 +91,7 @@ struct TVoidSuspendedPromise
     std::suspend_always final_suspend() noexcept { return {}; }
     void return_void() {}
     void unhandled_exception() noexcept {
-        NDetail::AbortDetached("TVoidSuspendedTask");
+        NDetail::PrintFailureAndAbort("TVoidSuspendedTask", "a detached coroutine", std::current_exception());
     }
 };
 

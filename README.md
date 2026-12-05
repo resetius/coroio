@@ -55,9 +55,12 @@ TFuture<T>          owned task        same + carries a return value of type T
 // TVoidTask: spawn and forget — no co_await possible
 TVoidTask handle_connection(TSocket sock) {
     char buf[4096]; ssize_t n;
-    while ((n = co_await sock.ReadSome(buf, sizeof(buf))) > 0)
-        co_await sock.WriteSome(buf, n);
-    // an exception here aborts the process
+    try {
+        while ((n = co_await sock.ReadSome(buf, sizeof(buf))) > 0)
+            co_await sock.WriteSome(buf, n);
+    } catch (const std::system_error&) {
+        // the peer reset the connection; an exception that leaves the task aborts the process
+    }
 }
 
 // TFuture<T>: await the result

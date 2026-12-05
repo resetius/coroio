@@ -104,6 +104,8 @@ public:
      *        the exception. A loop that is stopped does not call it. It must not throw: an
      *        exception that leaves it terminates the process. Use it when the owner must act
      *        at once, for example to end a process that cannot work without this loop.
+     *        A task of `Submit` that throws after it moved to another thread, or a lazy task
+     *        started with `Start(nullptr)`, aborts the process instead and never reaches it.
      */
     void Start(TFailureHook onFailure = {}) {
         assert(!Thread_.joinable() && "TLoopThread is started once");
@@ -159,6 +161,8 @@ public:
      *
      * An exception that leaves the task ends the loop at the end of that step, see
      * `TLoop::Step()`. A task that moved to another thread and throws there aborts the process.
+     * The task must end before this TLoopThread is destroyed, also after it moved: a later thread
+     * may get the id of this loop's thread, see `TFuture<void, TLazyDetachedPolicy>::Start()`.
      */
     void Submit(TFuture<void, TLazyDetachedPolicy>&& task) {
         Inbox_.Push(TWork(std::move(task)));
@@ -177,7 +181,8 @@ public:
      * A coroutine that another thread may resume from its first suspension must be started
      * lazily: with g++ >= 15.2 the ramp decrements a non-atomic frame refcount after that
      * `await_suspend` returns, and a lost update leaks the frame. This holds for any hand-off
-     * to another thread, not only for `Post`.
+     * to another thread, not only for `Post`. A lazy task started with `Start(nullptr)` for this
+     * has no loop: its exception aborts the process and never reaches the failure hook.
      */
     void Post(std::coroutine_handle<> handle) {
         Inbox_.Push(TWork(handle));

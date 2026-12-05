@@ -320,8 +320,7 @@ private:
 
     // An exception of the loop's own work, not of a handler: see Work
     [[noreturn]] static void Fail() {
-        Report("a loop");
-        std::abort();
+        NDetail::PrintFailureAndAbort("TPoolActorSystem", "a loop", std::current_exception());
     }
 
     static void Guarded(const char* where, auto&& call) {

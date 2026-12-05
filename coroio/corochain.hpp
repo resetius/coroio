@@ -308,7 +308,7 @@ struct TFuture<void, TLazyDetachedPolicy> {
             if (Poller && Thread == std::this_thread::get_id()) {
                 Poller->KeepFailure(std::current_exception());
             } else {
-                NDetail::AbortDetached("TLazyDetachedPolicy");
+                NDetail::PrintFailureAndAbort("TLazyDetachedPolicy", "a detached coroutine", std::current_exception());
             }
         }
     };
@@ -323,7 +323,14 @@ struct TFuture<void, TLazyDetachedPolicy> {
         }
     }
 
-    /// Runs the task up to its first suspension on this thread, with `poller` (may be null) as its `TCurrentPoller`.
+    /**
+     * Runs the task up to its first suspension on this thread, with `poller` (may be null) as its `TCurrentPoller`.
+     *
+     * Call it on the thread that runs the loop of `poller`, and let the task end before that loop is destroyed:
+     * its exception goes to `poller` only on the thread of this call, by thread id. A task started before the
+     * loop's thread runs aborts on its exception, and one that ends on a new thread that got the id of a
+     * destroyed loop's thread would write into a freed poller.
+     */
     void Start(TPollerBase* poller) && {
         assert(Coro_);
         auto coro = std::exchange(Coro_, nullptr);
