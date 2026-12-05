@@ -23,6 +23,11 @@
 #include <utility>
 #include <vector>
 
+// winbase.h defines Yield() as a macro, which would empty Poller_.Yield() in the writer
+#ifdef Yield
+#undef Yield
+#endif
+
 namespace NNet {
 namespace NActors {
 
