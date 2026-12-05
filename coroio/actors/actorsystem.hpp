@@ -168,10 +168,15 @@ public:
     }
 
 private:
+    // Logs the exception that is being handled
+    static void Report(const char* where);
+
     void GcIterationSync();
     void ExecuteSync();
     void DrainReadyNodes();
     void AddPendingFuture(TLocalActorId id, TFuture<void>&& future) override;
+    // Waits for the suspended handler of `actorId`, then lets the actor take its next message
+    TFuture<void> Continue(TLocalActorId actorId, TFuture<void> handler);
     IOutputStream* RemoteStream(TActorId recipient) override;
     void DropLocalMessage(TActorId recipient) override;
 

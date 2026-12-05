@@ -522,6 +522,38 @@ void test_system_destroyed_while_handler_sleeps(TEngineFactory makeEngine) {
     ASSERT_TRUE(engine->RunUntil([&] { return asleep.load(); }));
 }
 
+// Throws after its sleep on the first message
+class TLateThrower : public ICoroActor {
+public:
+    explicit TLateThrower(std::atomic<int>& received)
+        : Received(received)
+    { }
+
+    TFuture<void> CoReceive(TMessageId, TBlob, TActorContext::TPtr ctx) override {
+        co_await ctx->Sleep(std::chrono::nanoseconds(0));
+        if (Received.fetch_add(1) == 0) {
+            throw std::runtime_error("the first handler fails after its sleep");
+        }
+    }
+
+    std::atomic<int>& Received;
+};
+
+// A handler that throws after it suspended is logged, and its actor goes on
+void test_suspended_handler_exception(TEngineFactory makeEngine) {
+    std::atomic<int> received = 0;
+    auto engine = makeEngine();
+    auto& actorSystem = engine->Runtime();
+    const auto id = actorSystem.Register(std::make_unique<TLateThrower>(received));
+    for (int i = 0; i < 3; ++i) {
+        actorSystem.Send<TPingMessage>(TActorId{}, id);
+    }
+    actorSystem.Send<TPoison>(TActorId{}, id);
+    engine->Serve();
+    ASSERT_TRUE(engine->RunUntilIdle());
+    ASSERT_EQ(received.load(), 3);
+}
+
 struct TValueMessage {
     static constexpr TMessageId MessageId = 410;
     int Value = 0;
@@ -3572,6 +3604,7 @@ int main(int argc, char** argv) {
     ADD_TEST(engine_test, test_schedule);
     ADD_TEST(engine_test, test_schedule_cancel);
     ADD_TEST(engine_test, test_system_destroyed_while_handler_sleeps);
+    ADD_TEST(engine_test, test_suspended_handler_exception);
     ADD_TEST(engine_test, test_actor_context_register_schedule_cancel);
     ADD_TEST(unit_test, test_actors_on_another_runtime);
     ADD_TEST(engine_test, test_sync_ping_pong);
@@ -3588,6 +3621,7 @@ int main(int argc, char** argv) {
     ADD_TEST(pool_engine_test, test_schedule);
     ADD_TEST(pool_engine_test, test_schedule_cancel);
     ADD_TEST(pool_engine_test, test_system_destroyed_while_handler_sleeps);
+    ADD_TEST(pool_engine_test, test_suspended_handler_exception);
     ADD_TEST(pool_engine_test, test_actor_context_register_schedule_cancel);
     ADD_TEST(pool_engine_test, test_sync_ping_pong);
     ADD_TEST(pool_engine_test, test_ring_of_actors);

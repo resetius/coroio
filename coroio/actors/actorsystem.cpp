@@ -1,4 +1,5 @@
 #include <coroio/actors/actorsystem.hpp>
+#include <coroio/print_failure.hpp>
 
 #include <stdexcept>
 
@@ -13,6 +14,10 @@ TActorSystem::~TActorSystem() {
     for (auto handle : Handles) {
         handle.destroy();
     }
+}
+
+void TActorSystem::Report(const char* where) {
+    NDetail::PrintFailure("TActorSystem", where, std::current_exception());
 }
 
 TActorId TActorSystem::Register(IActor::TPtr actor) {
@@ -291,27 +296,35 @@ void TActorSystem::AddPendingFuture(TLocalActorId actorId, TFuture<void>&& futur
     assert(!Actors[actorId].Pending.raw() && "Actor already has a pending future");
     assert(actorId < Actors.size() && "ActorId out of range");
 
-    auto pendingLambda = [this, actorId]() {
-        // if we were in pending
-        // we need to try restart ActorSystem loop
-        auto& pending = Actors[actorId].Pending;
-        if (pending.raw()) {
-            CleanupMessages.emplace_back(std::move(pending)); // we cannot delete coroutine from itself, need to do "gc"
-            pending = {};
-            Actors[actorId].Flags.IsReady = 0;
+    Actors[actorId].Pending = Continue(actorId, std::move(future));
+}
 
-            // if Sent to actorId was called, we need to check if it has any messages in mailbox
-            auto& mailbox = Actors[actorId].Mailbox;
-            if (!mailbox->Empty()) {
-                Actors[actorId].Flags.IsReady = 1;
-                ReadyActors.Push(TLocalActorId{actorId});
-            }
+TFuture<void> TActorSystem::Continue(TLocalActorId actorId, TFuture<void> handler)
+{
+    // Not Accept: it skips its continuation when the handler throws, and the mailbox would stay paused
+    try {
+        co_await handler;
+    } catch (...) {
+        Report("Receive");
+    }
 
-            YieldNotify();
+    // if we were in pending
+    // we need to try restart ActorSystem loop
+    auto& pending = Actors[actorId].Pending;
+    if (pending.raw()) {
+        CleanupMessages.emplace_back(std::move(pending)); // we cannot delete coroutine from itself, need to do "gc"
+        pending = {};
+        Actors[actorId].Flags.IsReady = 0;
+
+        // if Sent to actorId was called, we need to check if it has any messages in mailbox
+        auto& mailbox = Actors[actorId].Mailbox;
+        if (!mailbox->Empty()) {
+            Actors[actorId].Flags.IsReady = 1;
+            ReadyActors.Push(TLocalActorId{actorId});
         }
-    };
 
-    Actors[actorId].Pending = std::move(future.Accept(pendingLambda));
+        YieldNotify();
+    }
 }
 
 } // namespace NNet
