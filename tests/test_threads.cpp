@@ -996,6 +996,14 @@ void test_loop_pool_calls_failure_hook() {
     });
     pool.Post(1, task.Handle);
     const bool called = WaitFor([&] { return calls.load() > 0; });
+    std::atomic<int> ran = 0;
+    auto mark = [](std::atomic<int>& ran) -> TFuture<void, TLazyDetachedPolicy> {
+        ran.fetch_add(1);
+        co_return;
+    };
+    pool.Submit(0, mark(ran));
+    pool.Submit(2, mark(ran));
+    const bool othersRun = WaitFor([&] { return ran.load() == 2; });
     pool.Stop();
     std::string joined;
     try {
@@ -1005,6 +1013,7 @@ void test_loop_pool_calls_failure_hook() {
     }
     task.Handle.destroy();
     ASSERT_TRUE(called);
+    ASSERT_TRUE(othersRun);
     ASSERT_EQ(calls.load(), 1);
     ASSERT_TRUE(onFailedLoop);
     ASSERT_STREQ(error.c_str(), "task failed");
@@ -1019,7 +1028,7 @@ void test_loop_pool_aborts_on_failure_by_default() {
         pool.Poller(1).Fail.store(true);
         pool.Start();
         std::this_thread::sleep_for(std::chrono::seconds(10));
-    }, "TLoopPool: a loop failed: poll failed");
+    }, "TLoopPool: a loop threw: poll failed");
 }
 
 #endif // _WIN32
