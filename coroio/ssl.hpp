@@ -8,8 +8,10 @@
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 
+#include <exception>
 #include <stdexcept>
 #include <functional>
+#include <utility>
 
 #include "base.hpp"
 #include "corochain.hpp"
@@ -140,9 +142,11 @@ public:
             Rbio = other.Rbio;
             Wbio = other.Wbio;
             Handshake = other.Handshake;
+            HandshakeError = other.HandshakeError;
             other.Ssl = nullptr;
             other.Rbio = other.Wbio = nullptr;
             other.Handshake = nullptr;
+            other.HandshakeError = nullptr;
         }
         return *this;
     }
@@ -221,9 +225,9 @@ public:
     /**
      * @brief Reads up to `size` decrypted bytes into `data`.
      *
-     * Waits for the handshake to complete if it hasn't yet. Returns bytes read
-     * (>0), `0` on clean TLS shutdown, or a negative value on transient error.
-     * Throws `std::runtime_error` on fatal TLS errors.
+     * Waits for the handshake to complete if it hasn't yet and rethrows its
+     * failure. Returns bytes read (>0), `0` on clean TLS shutdown, or a negative
+     * value on transient error. Throws `std::runtime_error` on fatal TLS errors.
      */
     TFuture<ssize_t> ReadSome(void* data, size_t size) {
         co_await WaitHandshake();
@@ -246,9 +250,9 @@ public:
     /**
      * @brief Encrypts and sends all `size` bytes from `data`.
      *
-     * Waits for the handshake to complete if it hasn't yet. Returns `size` on
-     * success (all bytes are always written). Throws `std::runtime_error` on
-     * TLS error or connection close.
+     * Waits for the handshake to complete if it hasn't yet and rethrows its
+     * failure. Returns `size` on success (all bytes are always written). Throws
+     * `std::runtime_error` on TLS error or connection close.
      */
     TFuture<ssize_t> WriteSome(const void* data, size_t size) {
         co_await WaitHandshake();
@@ -343,9 +347,33 @@ private:
     }
 
     TVoidSuspendedTask RunHandshake() {
-        // TODO: catch exception
-        co_await DoHandshake();
-        co_return;
+        try {
+            co_await DoHandshake();
+            co_return;
+        } catch (...) {
+            // Nobody awaits this task: the waiters rethrow the error instead.
+            HandshakeError = std::current_exception();
+        }
+
+        // A waiter may destroy the socket and this frame with it, so resume them
+        // from a suspended frame that never resumes; ~TSslSocket destroys it.
+        struct TResumeWaiters {
+            bool await_ready() {
+                return false;
+            }
+
+            void await_suspend(std::coroutine_handle<>) {
+                auto waiters = std::move(Waiters);
+                for (auto w : waiters) {
+                    w.resume();
+                }
+            }
+
+            void await_resume() { }
+
+            std::vector<std::coroutine_handle<>> Waiters;
+        };
+        co_await TResumeWaiters { std::exchange(Waiters, {}) };
     }
 
     auto WaitHandshake() {
@@ -354,20 +382,25 @@ private:
         }
         struct TAwaitable {
             bool await_ready() {
-                return !handshake || handshake.done();
+                return !handshake || handshake.done() || *error;
             }
 
             void await_suspend(std::coroutine_handle<> h) {
                 waiters->push_back(h);
             }
 
-            void await_resume() { }
+            void await_resume() {
+                if (*error) {
+                    std::rethrow_exception(*error);
+                }
+            }
 
             std::coroutine_handle<> handshake;
             std::vector<std::coroutine_handle<>>* waiters;
+            std::exception_ptr* error;
         };
 
-        return TAwaitable { Handshake, &Waiters };
+        return TAwaitable { Handshake, &Waiters, &HandshakeError };
     };
 
     void LogState() {
@@ -395,6 +428,7 @@ private:
     const char* LastState = nullptr;
 
     std::coroutine_handle<> Handshake;
+    std::exception_ptr HandshakeError;
     std::vector<std::coroutine_handle<>> Waiters;
 };
 
