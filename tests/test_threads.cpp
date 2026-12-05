@@ -968,20 +968,19 @@ struct TRethrowingTask {
     std::coroutine_handle<promise_type> Handle;
 };
 
-// Posted, it starts inside the task runner of the loop, which keeps the exception (#304): it yields
-// first, so that the poller resumes it
-TRethrowingTask ThrowOnLoop(TSelect& poller) {
-    co_await poller.Yield();
+TRethrowingTask ThrowAtOnce() {
     throw std::runtime_error("task failed");
+    co_return;
 }
 
 } // namespace
 
-// A task that throws past its loop reaches the failure hook on the thread of that loop; the other
-// loops run on until Stop, and Join rethrows the exception after a hook that returns
+// A posted coroutine that throws from its first resume(), in the task runner, ends its loop: the
+// failure hook gets the exception on the thread of that loop; the other loops run on until Stop,
+// and Join rethrows the exception after a hook that returns
 void test_loop_pool_calls_failure_hook() {
     TLoopPool<TSelect> pool(3);
-    auto task = ThrowOnLoop(pool.Poller(1));
+    auto task = ThrowAtOnce();
     std::atomic<int> calls = 0;
     bool onFailedLoop = false;
     std::string error;
