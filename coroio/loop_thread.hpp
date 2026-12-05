@@ -51,8 +51,9 @@ namespace NNet {
  * destroyed, and only then does a peer see the end of its stream.
  *
  * An exception that ends the loop (a poller throws `std::system_error` when its
- * system call fails) does not terminate the process: `Join()` rethrows it. An owner
- * that must learn of it at once, not at `Join()`, passes a failure hook to `Start()`.
+ * system call fails, or one leaves the `resume()` of a coroutine on the loop, also of a
+ * handle of `Post`) does not terminate the process: `Join()` rethrows it.
+ * An owner that must learn of it at once, not at `Join()`, passes a failure hook to `Start()`.
  *
  * @tparam TPoller Polling backend; any POSIX poller.
  *
@@ -113,9 +114,10 @@ public:
             } catch (...) {
                 // Read by Join() after join(), which orders it after this write
                 Error_ = std::current_exception();
-                if (onFailure) {
-                    onFailure(Error_);
-                }
+            }
+            // Also set when the loop stopped on an exception, see Fail
+            if (Error_ && onFailure) {
+                onFailure(Error_);
             }
         });
     }
@@ -182,11 +184,22 @@ private:
     using TLazyTask = TFuture<void, TLazyDetachedPolicy>;
     using TWork = std::variant<TLazyTask, std::coroutine_handle<>>;
 
+    // Called in a catch of WaitStop or WaitTask. Their TFuture would keep the exception, and the loop would
+    // run on without stops or tasks (#304): it ends the loop, as a throw from a coroutine the poller resumes does.
+    void Fail() {
+        Error_ = std::current_exception();
+        Loop_.Stop();
+    }
+
     // TLoop::Stop() is not thread-safe, so the request comes through the notifier
     // and the loop thread stops its own loop.
     TFuture<void> WaitStop() {
-        co_await StopNotifier_.Wait();
-        Loop_.Stop();
+        try {
+            co_await StopNotifier_.Wait();
+            Loop_.Stop();
+        } catch (...) {
+            Fail();
+        }
     }
 
     // Tasks and handles run between two turns of the poller, given by Yield(). A coroutine that posts
@@ -195,12 +208,16 @@ private:
     static constexpr size_t WorkPerPass = 256;
 
     TFuture<void> WaitTask() {
-        while (true) {
-            co_await TaskNotifier_.Wait();
-            while (RunPass()) {
-                // Not Wait(): it reads a pending signal at once, without a turn of the poller
-                co_await Loop_.Poller().Yield();
+        try {
+            while (true) {
+                co_await TaskNotifier_.Wait();
+                while (RunPass()) {
+                    // Not Wait(): it reads a pending signal at once, without a turn of the poller
+                    co_await Loop_.Poller().Yield();
+                }
             }
+        } catch (...) {
+            Fail();
         }
     }
 
@@ -224,9 +241,10 @@ private:
     TNotifier<TPoller> StopNotifier_;
     TNotifier<TPoller> TaskNotifier_;
     TGrowMailbox<TWork> Inbox_;
+    // Before the two coroutines: they start in the constructor, and Fail() may write it there
+    std::exception_ptr Error_;
     TFuture<void> Stopper_;
     TFuture<void> TaskWaiter_;
-    std::exception_ptr Error_;
     std::thread Thread_;
     // The id of Thread_, written by that thread: other threads may not read Thread_ while Start runs
     std::atomic<std::thread::id> Id_;
