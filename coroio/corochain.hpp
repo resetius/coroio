@@ -60,6 +60,7 @@
 #include <memory>
 #include <functional>
 #include <exception>
+#include <thread>
 #include <utility>
 
 #include "promises.hpp"
@@ -271,8 +272,18 @@ struct TFuture<void> : public TFutureBase<void> {
     }
 };
 
+/**
+ * Policy of a lazy task that frees itself when it ends, as the tasks of `TLoopThread::Submit()`.
+ *
+ * Its exception is not rethrown from `resume()`: that may be an inline resume by another coroutine
+ * (a resolver, an Ask), which it would end. It goes to the poller that started the task, and
+ * `TLoop::Step()` rethrows it. A task started without a poller, or that ends on another thread
+ * than the one that started it, aborts the process instead, as `TVoidTask` does.
+ */
 struct TLazyDetachedPolicy {
-    void* Poller = nullptr;
+    TPollerBase* Poller = nullptr;
+    // A task that moved to another loop must not write into the poller of this one
+    std::thread::id Thread;
 
     std::suspend_always initial_suspend() noexcept { return {}; }
     std::suspend_never final_suspend() noexcept { return {}; }
@@ -293,7 +304,13 @@ struct TFuture<void, TLazyDetachedPolicy> {
         }
 
         void return_void() noexcept {}
-        void unhandled_exception() noexcept {}
+        void unhandled_exception() noexcept {
+            if (Poller && Thread == std::this_thread::get_id()) {
+                Poller->KeepFailure(std::current_exception());
+            } else {
+                NDetail::PrintFailureAndAbort("TLazyDetachedPolicy", "a detached coroutine", std::current_exception());
+            }
+        }
     };
 
     TFuture(TFuture&& other) noexcept
@@ -306,10 +323,20 @@ struct TFuture<void, TLazyDetachedPolicy> {
         }
     }
 
-    void Start(void* poller) && {
+    /**
+     * Runs the task up to its first suspension on this thread, with `poller` (may be null) as its `TCurrentPoller`.
+     *
+     * Call it on the thread that runs the loop of `poller`, and let the task end before that loop is destroyed:
+     * its exception goes to `poller` only on the thread of this call, by thread id. A task started before the
+     * loop's thread runs aborts if it throws after its first suspension, on the loop's thread (a throw before
+     * it happens inside this call and goes to `poller`), and one that ends on a new thread that got the id
+     * of a destroyed loop's thread would write into a freed poller.
+     */
+    void Start(TPollerBase* poller) && {
         assert(Coro_);
         auto coro = std::exchange(Coro_, nullptr);
         coro.promise().Poller = poller;
+        coro.promise().Thread = std::this_thread::get_id();
         coro.resume();
     }
 

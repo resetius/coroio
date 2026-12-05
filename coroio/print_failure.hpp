@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 
 namespace NNet {
@@ -18,6 +19,12 @@ inline void PrintFailure(const char* who, const char* where, std::exception_ptr 
     } catch (...) {
         std::fprintf(stderr, "%s: %s threw\n", who, where);
     }
+}
+
+// PrintFailure, then ends the process: for a failure that nothing can go on after
+[[noreturn]] inline void PrintFailureAndAbort(const char* who, const char* where, std::exception_ptr error) noexcept {
+    PrintFailure(who, where, error);
+    std::abort();
 }
 
 } // namespace NDetail

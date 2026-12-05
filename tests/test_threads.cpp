@@ -976,13 +976,22 @@ TRethrowingTask ThrowOnLoop(TSelect* yieldOn) {
     throw std::runtime_error("task failed");
 }
 
+// As ThrowOnLoop, as a task of Submit: its promise does not rethrow, its loop raises the exception
+TFuture<void, TLazyDetachedPolicy> ThrowSubmitted(bool yieldFirst) {
+    if (yieldFirst) {
+        auto& poller = co_await TCurrentPoller<TSelect>{};
+        co_await poller.Yield();
+    }
+    throw std::runtime_error("task failed");
+}
+
 } // namespace
 
-// A posted coroutine that throws ends its loop: the failure hook gets the exception on the thread
-// of that loop; the other loops run on until Stop, and Join rethrows the exception after a hook that returns
-void CheckFailureHook(bool yieldFirst) {
+// A posted coroutine or a submitted task that throws ends its loop: the failure hook gets the exception on
+// the thread of that loop; the other loops run on until Stop, and Join rethrows the exception after a hook that returns
+void CheckFailureHook(bool yieldFirst, bool submit) {
     TLoopPool<TSelect> pool(3);
-    auto task = ThrowOnLoop(yieldFirst ? &pool.Poller(1) : nullptr);
+    std::coroutine_handle<> posted;
     std::atomic<int> calls = 0;
     bool onFailedLoop = false;
     std::string error;
@@ -995,7 +1004,12 @@ void CheckFailureHook(bool yieldFirst) {
         }
         calls.fetch_add(1);
     });
-    pool.Post(1, task.Handle);
+    if (submit) {
+        pool.Submit(1, ThrowSubmitted(yieldFirst));
+    } else {
+        posted = ThrowOnLoop(yieldFirst ? &pool.Poller(1) : nullptr).Handle;
+        pool.Post(1, posted);
+    }
     const bool called = WaitFor([&] { return calls.load() > 0; });
     std::atomic<int> ran = 0;
     auto mark = [](std::atomic<int>& ran) -> TFuture<void, TLazyDetachedPolicy> {
@@ -1012,7 +1026,9 @@ void CheckFailureHook(bool yieldFirst) {
     } catch (const std::runtime_error& ex) {
         joined = ex.what();
     }
-    task.Handle.destroy();
+    if (posted) {
+        posted.destroy();
+    }
     ASSERT_TRUE(called);
     ASSERT_TRUE(othersRun);
     ASSERT_EQ(calls.load(), 1);
@@ -1023,12 +1039,90 @@ void CheckFailureHook(bool yieldFirst) {
 
 // A throw from the first resume(), in the task runner of the loop
 void test_loop_pool_calls_failure_hook() {
-    CheckFailureHook(false);
+    CheckFailureHook(false, false);
 }
 
 // A throw from a resume by the poller, after a yield
 void test_loop_pool_calls_failure_hook_from_poller() {
-    CheckFailureHook(true);
+    CheckFailureHook(true, false);
+}
+
+void test_loop_pool_submit_failure_calls_hook() {
+    CheckFailureHook(false, true);
+}
+
+void test_loop_pool_submit_failure_calls_hook_from_poller() {
+    CheckFailureHook(true, true);
+}
+
+namespace {
+
+// Keeps the handle of the coroutine that awaits it, for another coroutine to resume inline
+struct TParked {
+    std::coroutine_handle<>& Handle;
+
+    bool await_ready() const noexcept {
+        return false;
+    }
+
+    void await_suspend(std::coroutine_handle<> handle) noexcept {
+        Handle = handle;
+    }
+
+    void await_resume() const noexcept {
+    }
+};
+
+} // namespace
+
+// A submitted task that another coroutine resumes inline, as a resolver resumes its waiters, does not
+// throw into that coroutine: it runs on, and the loop ends after the step
+void test_loop_thread_submit_failure_skips_resumer() {
+    TLoopThread<TSelect> io;
+    std::coroutine_handle<> parked;
+    std::atomic<bool> resumerRanOn = false;
+    io.Submit([](std::coroutine_handle<>& parked) -> TFuture<void, TLazyDetachedPolicy> {
+        co_await TParked{parked};
+        throw std::runtime_error("task failed");
+    }(parked));
+    io.Submit([](std::coroutine_handle<>& parked, std::atomic<bool>& ranOn) -> TFuture<void, TLazyDetachedPolicy> {
+        parked.resume();
+        ranOn.store(true);
+        co_return;
+    }(parked, resumerRanOn));
+    io.Start();
+    const bool ranOn = WaitFor([&] { return resumerRanOn.load(); });
+    io.Stop();
+    std::string joined;
+    try {
+        io.Join();
+    } catch (const std::runtime_error& ex) {
+        joined = ex.what();
+    }
+    ASSERT_TRUE(ranOn);
+    ASSERT_STREQ(joined.c_str(), "task failed");
+}
+
+namespace {
+
+TFuture<void, TLazyDetachedPolicy> ThrowAfterMove(TLoopThread<TSelect>& other) {
+    co_await TSwitchTo<TSelect>{other};
+    throw std::runtime_error("moved task failed");
+}
+
+} // namespace
+
+// A submitted task that throws on the thread of another loop has no loop to report to: it aborts the process
+void test_moved_task_aborts_on_exception() {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH({
+        TLoopThread<TSelect> home;
+        TLoopThread<TSelect> other;
+        home.Submit(ThrowAfterMove(other));
+        other.Start();
+        home.Start();
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+    }, "TLazyDetachedPolicy: a detached coroutine threw: moved task failed");
 }
 
 // By default a failed loop stops the process: the other loops would serve on without it
@@ -1043,6 +1137,28 @@ void test_loop_pool_aborts_on_failure_by_default() {
 }
 
 #endif // _WIN32
+
+namespace {
+
+TVoidTask ThrowDetached() {
+    throw std::runtime_error("detached task failed");
+    co_return;
+}
+
+TFuture<void, TLazyDetachedPolicy> ThrowLazy() {
+    throw std::runtime_error("lazy task failed");
+    co_return;
+}
+
+} // namespace
+
+// A detached coroutine with no loop to report to prints its exception and aborts the process:
+// a TVoidTask, and a lazy task started without a poller
+void test_detached_coroutine_aborts_on_exception() {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(ThrowDetached(), "TVoidTask: a detached coroutine threw: detached task failed");
+    EXPECT_DEATH(ThrowLazy().Start(nullptr), "TLazyDetachedPolicy: a detached coroutine threw: lazy task failed");
+}
 
 void test_run_queue_fifo_and_capacity() {
     TRunQueue queue;
@@ -1176,6 +1292,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(unit_test, test_run_queue_fifo_and_capacity);
     ADD_TEST(unit_test, test_run_queue_steals_older_half);
     ADD_TEST(unit_test, test_run_queue_steal_race);
+    ADD_TEST(unit_test, test_detached_coroutine_aborts_on_exception);
 #ifndef _WIN32
     ADD_TEST(my_unit_poller, test_loop_thread_runs_coroutines);
     ADD_TEST(my_unit_poller, test_loop_thread_stop);
@@ -1190,6 +1307,10 @@ int main(int argc, char* argv[]) {
     ADD_TEST(unit_test, test_loop_pool_calls_failure_hook);
     ADD_TEST(unit_test, test_loop_pool_calls_failure_hook_from_poller);
     ADD_TEST(unit_test, test_loop_pool_aborts_on_failure_by_default);
+    ADD_TEST(unit_test, test_loop_pool_submit_failure_calls_hook);
+    ADD_TEST(unit_test, test_loop_pool_submit_failure_calls_hook_from_poller);
+    ADD_TEST(unit_test, test_loop_thread_submit_failure_skips_resumer);
+    ADD_TEST(unit_test, test_moved_task_aborts_on_exception);
 #endif
 
     return RUN_ALL_TESTS();
