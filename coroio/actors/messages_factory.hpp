@@ -16,9 +16,10 @@ namespace NActors {
  * - `RegisterDeserializer<T>` lets the loop that reads an inbound connection of
  *   `TPoolActorSystem::Serve` build `T`.
  *
- * The nodes look the types up on the threads that send, with no lock against registration:
- * register a type before another thread may send it. Register the deserializers before the
- * loops start: they read the factory.
+ * Registration takes no lock and may reallocate the tables of all types, which the nodes read on
+ * the threads that send and the loops read for their inbound connections. Register all types
+ * before the pool starts or before any send; later, only the one thread that sends may register
+ * serializers and payload writers, as on a `TActorSystem`.
  */
 class TMessagesFactory {
 public:

@@ -405,7 +405,7 @@ int templatedMain(int argc, char** argv) {
     auto runner = [&]<size_t MessageSize>() {
         using TPingMessageType = TPingMessage<MessageSize>;
 
-        const TActorId pingActorId = sys.Register(MakePingActor<MessageSize>(factory, deferred, myNodeId == nodeIds.front(), messages, nextNodeId, nodeIds));
+        const TActorId pingActorId = sys.Register(MakePingActor<MessageSize>(factory, false, myNodeId == nodeIds.front(), messages, nextNodeId, nodeIds));
 
         if (myNodeId == nodeIds.front()) {
             auto firstPing = [&]() -> TVoidTask {

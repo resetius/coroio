@@ -185,34 +185,6 @@ constexpr TNodeId LocalNode = 1;
 constexpr TNodeId RemoteNode = 2;
 constexpr TNodeId OtherNode = 3;
 
-// For the blobs of Near objects that the tests send
-struct TAllocator {
-    void* Acquire(size_t size) {
-        return ::operator new(size);
-    }
-
-    void Release(void* ptr) {
-        ::operator delete(ptr);
-    }
-};
-
-struct TVectorStream {
-    std::string Data;
-
-    std::span<char> Acquire(size_t size) {
-        const size_t committed = Data.size();
-        Data.resize(committed + size);
-        return {Data.data() + committed, size};
-    }
-
-    void Commit(size_t) {
-    }
-
-    uint64_t Offset() const {
-        return Data.size();
-    }
-};
-
 // Mostly small payloads; every 64th one is between 64 and 256 KiB
 size_t MixedSize(uint32_t seq) {
     return seq % 64 == 63 ? 64 * 1024 + (seq * 7919) % (192 * 1024) : (seq * 31) % 200;
@@ -938,6 +910,8 @@ void test_pool_transport_writer_that_throws_releases_the_node() {
         ids.push_back(peers.First.System.Register(std::make_unique<TFragileSender>(peer, i)));
     }
     peers.Start();
+    // From outside the loops: the frame begun for it gives the lock back as the send throws
+    ASSERT_THROW(peers.First.System.template Send<TFragile>(TActorId{}, peer, TFragile{"BAD"}), std::runtime_error);
     for (int round = 0; round < 3; ++round) {
         for (const auto& id : ids) {
             peers.First.System.template Send<TGo>(id, id);

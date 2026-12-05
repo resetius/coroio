@@ -170,33 +170,6 @@ const TActorId Recipient(2, 2, 2);
 constexpr TMessageId EmptyMessageId = 55;
 const std::string EndText = "END-OF-STREAM";
 
-struct TAllocator {
-    void* Acquire(size_t size) {
-        return ::operator new(size);
-    }
-
-    void Release(void* ptr) {
-        ::operator delete(ptr);
-    }
-};
-
-struct TVectorStream {
-    std::string Data;
-
-    std::span<char> Acquire(size_t size) {
-        const size_t committed = Data.size();
-        Data.resize(committed + size);
-        return {Data.data() + committed, size};
-    }
-
-    void Commit(size_t) {
-    }
-
-    uint64_t Offset() const {
-        return Data.size();
-    }
-};
-
 // The bytes of a TText frame: they do not depend on the stream offset
 std::string TextFrame(const std::string& text) {
     TVectorStream stream;
