@@ -9,8 +9,6 @@ set(SOURCES
     node.cpp
     output_buffer.hpp
     pool_actorsystem.hpp
-    threaded_inbound.hpp
-    threaded_node.hpp
     messages.hpp
     messages.cpp
     messages_factory.hpp

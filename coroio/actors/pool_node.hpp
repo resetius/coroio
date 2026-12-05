@@ -131,9 +131,9 @@ public:
     TPoolNode& operator=(const TPoolNode&) = delete;
 
     /// The lock of the producer side, held across `Offset`, `Acquire` and `Commit` of one frame: by
-    /// `TFrames`, or by a `std::lock_guard` around one `SerializeFarInplace`. Call neither `Send` nor
-    /// `Drain` while holding it: on the home loop `Drain` runs the writer at once, which then waits for
-    /// this lock forever.
+    /// `TFrames::Begin`, or by a `std::lock_guard` around one `SerializeFarInplace`. Call neither `Send`
+    /// nor `Drain` while holding it: on the home loop `Drain` runs the writer at once, which then waits
+    /// for this lock forever.
     TFrameLock& ProducerLock() {
         return Lock_;
     }
@@ -141,17 +141,13 @@ public:
     /**
      * @brief Writes whole frames into the node as an `IOutputStream`, e.g. for `SerializeFarInplace`.
      *
-     * The first call of a frame takes `ProducerLock()`, unless `Begin` took it, and its `Commit` releases
-     * it. A writer that throws before `Commit` leaves the lock taken: `Release()` and the destructor give
-     * it back, and the next `Acquire` reuses the bytes of the uncommitted frame. One stream per thread.
+     * `Begin` takes `ProducerLock()` for a frame, and its `Commit` releases it. A writer that throws
+     * before `Commit` leaves the lock taken: `Release()` and the destructor give it back, and the next
+     * frame reuses the bytes of the uncommitted one. One stream per thread.
      */
     class TFrames final : public IOutputStream {
     public:
         TFrames() = default;
-
-        explicit TFrames(TPoolNode& node)
-            : Node_(&node)
-        { }
 
         ~TFrames() {
             Release();
@@ -160,7 +156,7 @@ public:
         TFrames(const TFrames&) = delete;
         TFrames& operator=(const TFrames&) = delete;
 
-        /// Starts a frame into `node` and takes its lock now. The previous frame was committed or
+        /// Starts a frame into `node` and takes its lock. The previous frame was committed or
         /// released (`SendFar` releases a frame that throws, see `AbandonRemoteStream`).
         void Begin(TPoolNode& node) {
             assert(!Locked_ && "the previous frame holds the lock");
@@ -170,9 +166,7 @@ public:
         }
 
         std::span<char> Acquire(size_t size) override {
-            if (!Locked_) [[unlikely]] {
-                return LockAndAcquire(size);
-            }
+            assert(Locked_ && "Begin starts a frame");
             return Node_->Acquire(size);
         }
 
@@ -183,9 +177,7 @@ public:
         }
 
         uint64_t Offset() const override {
-            if (!Locked_) [[unlikely]] {
-                Lock();
-            }
+            assert(Locked_ && "Begin starts a frame");
             return Node_->Offset();
         }
 
@@ -198,21 +190,8 @@ public:
         }
 
     private:
-        void Lock() const {
-            Node_->Lock_.lock();
-            Locked_ = true;
-        }
-
-        // Out of line and a tail call, so that Acquire after Begin stays a leaf: with the lock inside,
-        // g++ 15 gave it a stack frame, 29 instructions per frame instead of 14 (rpi5, callgrind, 0 B ping
-        // with --threads 1)
-        [[gnu::noinline]] std::span<char> LockAndAcquire(size_t size) {
-            Lock();
-            return Node_->Acquire(size);
-        }
-
         TPoolNode* Node_ = nullptr;
-        mutable bool Locked_ = false;
+        bool Locked_ = false;
     };
 
     void Send(TEnvelope&& envelope) override {

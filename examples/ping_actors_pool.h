@@ -15,8 +15,9 @@
  * `port`. After `delayMs`, `firstPings` empty blobs of message `ping` go to the actor from this thread.
  * Returns 0, or 1 if a loop failed.
  *
- * It lives in a translation unit of its own, so the code of the actors is compiled as without it,
- * see ping_actors_io.h.
+ * It lives in a translation unit of its own, so the code of the actors is compiled as without it:
+ * gcc devirtualizes the calls through INode speculatively when the unit defines one implementation,
+ * and TPoolNode would be a second one.
  */
 template<typename TPoller>
 int RunPingPool(int threads, NNet::NActors::TNodeId nodeId, const std::vector<std::tuple<int, NNet::THostPort>>& nodes,

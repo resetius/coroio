@@ -11,12 +11,14 @@ namespace NActors {
  * @brief Serializers and deserializers of message types, by message id.
  *
  * - `RegisterSerializer<T>` lets a node write `T` to the wire.
- * - `RegisterPayloadWriter<T>` also lets a `TThreadedNode` write the payloads of Near
- *   objects of `T` on its I/O thread; the I/O thread does not read the factory for it.
- * - `RegisterDeserializer<T>` lets a `TThreadedInbound` build `T` on its I/O thread.
+ * - `RegisterPayloadWriter<T>` also lets a `TPoolNode` write the payloads of Near objects
+ *   of `T` on the loop that owns its socket; that loop does not read the factory for it.
+ * - `RegisterDeserializer<T>` lets the loop that reads an inbound connection of
+ *   `TPoolActorSystem::Serve` build `T`.
  *
- * Registration and the lookups of the nodes run on the thread of the actor system.
- * Register the deserializers before the inbound threads start: they read the factory.
+ * The nodes look the types up on the threads that send, with no lock against registration:
+ * register a type before another thread may send it. Register the deserializers before the
+ * loops start: they read the factory.
  */
 class TMessagesFactory {
 public:
@@ -49,14 +51,14 @@ public:
     }
 
     /**
-     * @brief `RegisterSerializer<T>`, and a `TThreadedNode` writes the payloads of Near objects of `T` on its I/O thread.
+     * @brief `RegisterSerializer<T>`, and a `TPoolNode` writes the payloads of Near objects of `T` on the loop that owns its socket.
      *
-     * The node takes `SerializedSize` in `Send` and calls `SerializeTo` later, on its I/O
-     * thread, where it then destroys the object. So for `T`:
+     * The node takes `SerializedSize` in `Send` and calls `SerializeTo` later, on the loop
+     * that owns its socket, where it then destroys the object. So for `T`:
      * - what `SerializeTo` reads must not change, and must stay alive, until the object is destroyed;
-     * - the destructor of the object and the deleter of its blob must be safe on the I/O thread;
+     * - the destructor of the object and the deleter of its blob must be safe on that loop;
      * - `SerializeTo` must write every byte of `out`: the frame is not zeroed, and what it leaves
-     *   is whatever the segment held before;
+     *   is whatever the buffer held before;
      * - `SerializeTo` must not throw: check the object in `SerializedSize`, which throws to the
      *   sender. An exception from `SerializeTo` terminates the process.
      */

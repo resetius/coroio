@@ -179,7 +179,8 @@ public:
                 // sender outside the loops drains the node itself
                 if (auto* node = NodeOf(recipient)) {
                     {
-                        typename TPoolNode<TPoller>::TFrames frames(*node);
+                        typename TPoolNode<TPoller>::TFrames frames;
+                        frames.Begin(*node);
                         SerializeFarInplace<T>(frames, sender, recipient, std::forward<Args>(args)...);
                     }
                     node->Drain();
@@ -730,14 +731,8 @@ private:
 
         // What a connection of this loop hands its envelopes to, see ReadInbound
         struct TInbound {
-            // Never, as in TActorSystem::Serve and io2: actors may keep zero-copy blobs as long as they like,
-            // and flow control is the application's (qdbd bounds the data in flight with its stream window)
-            bool Full() const {
-                return false;
-            }
-
             // The work of the system, not of the connection: what it throws stops the process, as in Work
-            void Deliver(TEnvelope&& envelope, size_t) {
+            void Deliver(TEnvelope&& envelope) {
                 try {
                     Loop.Deliver(std::move(envelope), Wake);
                 } catch (...) {
