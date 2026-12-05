@@ -174,6 +174,9 @@ TFuture<void> ConnectNode(TPoller& poller, TResolver& resolver, const std::funct
             co_return;
         } catch (const std::exception& ex) {
             std::fprintf(stderr, "Error connecting to %s: %s\n", hostPort.ToString().c_str(), ex.what());
+        } catch (...) {
+            // E.g. of the socket factory: it waits for the back-off too, or TPoolNode would retry it at once
+            std::fprintf(stderr, "Error connecting to %s: unknown exception\n", hostPort.ToString().c_str());
         }
         co_await poller.Sleep(std::chrono::milliseconds(1000));
     }
