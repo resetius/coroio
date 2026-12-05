@@ -115,8 +115,20 @@ public:
     TPoolActorSystem(const TPoolActorSystem&) = delete;
     TPoolActorSystem& operator=(const TPoolActorSystem&) = delete;
 
-    /// Destroys the actors that are alive, without `BeforeUnregister`.
+    /// Destroys the actors that are alive, without `BeforeUnregister`. The destructor of one may join
+    /// threads that still send to the actors of this system. Such a thread may only `Send`, not `Register`,
+    /// and must be joined by the time the destructor of the last actor returns: the slots are freed then.
     ~TPoolActorSystem() {
+        // Every actor before any mailbox, as such sends go to the mailboxes; a handler before its actor,
+        // as its frame may still refer to the actor
+        for (auto& chunk : Chunks_) {
+            if (auto* slots = chunk.load(std::memory_order_relaxed)) {
+                for (auto& slot : slots->Slots) {
+                    slot.Handler = {};
+                    slot.Actor.reset();
+                }
+            }
+        }
         // Before the loop runtimes: a blob may free itself through the allocator of one
         for (auto& chunk : Chunks_) {
             delete chunk.load(std::memory_order_relaxed);
@@ -265,6 +277,7 @@ private:
     // One line per slot, so that senders to neighbouring actors do not share lines
     struct alignas(64) TSlot {
         ~TSlot() {
+            // Handler and Actor are empty here: ~TPoolActorSystem destroys every actor before any chunk
             delete Mailbox.load(std::memory_order_relaxed);
         }
 
@@ -278,7 +291,7 @@ private:
         // The holder of the token only
         IActor::TPtr Actor;
         // The handler that suspended, and what runs after it; it holds the token till then.
-        // After Actor: it is destroyed first, as its frame may still refer to the actor.
+        // ~TPoolActorSystem destroys it before Actor, as its frame may still refer to the actor.
         TFuture<void> Handler;
         bool Started = false;
     };
