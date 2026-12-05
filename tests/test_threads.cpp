@@ -968,19 +968,21 @@ struct TRethrowingTask {
     std::coroutine_handle<promise_type> Handle;
 };
 
-TRethrowingTask ThrowAtOnce() {
+// Throws from its first resume(), in the task runner of its loop, or, after a yield, from a resume by the poller
+TRethrowingTask ThrowOnLoop(TSelect* yieldOn) {
+    if (yieldOn) {
+        co_await yieldOn->Yield();
+    }
     throw std::runtime_error("task failed");
-    co_return;
 }
 
 } // namespace
 
-// A posted coroutine that throws from its first resume(), in the task runner, ends its loop: the
-// failure hook gets the exception on the thread of that loop; the other loops run on until Stop,
-// and Join rethrows the exception after a hook that returns
-void test_loop_pool_calls_failure_hook() {
+// A posted coroutine that throws ends its loop: the failure hook gets the exception on the thread
+// of that loop; the other loops run on until Stop, and Join rethrows the exception after a hook that returns
+void CheckFailureHook(bool yieldFirst) {
     TLoopPool<TSelect> pool(3);
-    auto task = ThrowAtOnce();
+    auto task = ThrowOnLoop(yieldFirst ? &pool.Poller(1) : nullptr);
     std::atomic<int> calls = 0;
     bool onFailedLoop = false;
     std::string error;
@@ -1017,6 +1019,16 @@ void test_loop_pool_calls_failure_hook() {
     ASSERT_TRUE(onFailedLoop);
     ASSERT_STREQ(error.c_str(), "task failed");
     ASSERT_STREQ(joined.c_str(), "task failed");
+}
+
+// A throw from the first resume(), in the task runner of the loop
+void test_loop_pool_calls_failure_hook() {
+    CheckFailureHook(false);
+}
+
+// A throw from a resume by the poller, after a yield
+void test_loop_pool_calls_failure_hook_from_poller() {
+    CheckFailureHook(true);
 }
 
 // By default a failed loop stops the process: the other loops would serve on without it
@@ -1176,6 +1188,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(my_unit_poller, test_grow_mailbox_stop_under_load);
     ADD_TEST(unit_test, test_loop_pool_stop_and_join);
     ADD_TEST(unit_test, test_loop_pool_calls_failure_hook);
+    ADD_TEST(unit_test, test_loop_pool_calls_failure_hook_from_poller);
     ADD_TEST(unit_test, test_loop_pool_aborts_on_failure_by_default);
 #endif
 
