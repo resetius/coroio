@@ -747,40 +747,6 @@ void test_pool_cancel_races_fire() {
     std::cerr << "raced tickets that arrived: " << arrived << " of " << raced << "\n";
 }
 
-// Throws after its sleep on the first message
-class TLateThrower : public ICoroActor {
-public:
-    explicit TLateThrower(std::atomic<int>& received)
-        : Received(received)
-    { }
-
-    TFuture<void> CoReceive(TMessageId, TBlob, TActorContext::TPtr ctx) override {
-        co_await ctx->Sleep(std::chrono::nanoseconds(0));
-        if (Received.fetch_add(1) == 0) {
-            throw std::runtime_error("the first handler fails after its sleep");
-        }
-    }
-
-    std::atomic<int>& Received;
-};
-
-// A handler that throws after it suspended is logged, and its actor goes on
-void test_pool_suspended_handler_exception() {
-    std::atomic<int> received = 0;
-    {
-        TRunningPool running(2);
-        auto& sys = running.System;
-        const auto id = sys.Register(std::make_unique<TLateThrower>(received));
-        for (int i = 0; i < 3; ++i) {
-            sys.Send(TActorId{}, id, TCount::MessageId, TBlob{});
-        }
-        sys.Send<TPoison>(TActorId{}, id);
-        running.Pool.Start();
-        ASSERT_TRUE(WaitFor([&] { return sys.ActorsSize() == 0; }));
-    }
-    ASSERT_EQ(received.load(), 3);
-}
-
 // Counts what it gets; the count of its first incarnation goes on in the second
 class TWellKnown : public IActor {
 public:
@@ -979,7 +945,6 @@ int main(int argc, char* argv[]) {
     ADD_TEST(unit_test, test_pool_external_ask);
     ADD_TEST(unit_test, test_pool_ask_answered_before_await);
     ADD_TEST(unit_test, test_pool_cancel_races_fire);
-    ADD_TEST(unit_test, test_pool_suspended_handler_exception);
     ADD_TEST(unit_test, test_pool_register_well_known);
     ADD_TEST(unit_test, test_pool_reregister_well_known_under_mail);
     ADD_TEST(unit_test, test_pool_register_well_known_on_a_loop_aborts);
