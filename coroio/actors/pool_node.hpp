@@ -11,7 +11,6 @@
 #include <cassert>
 #include <chrono>
 #include <coroutine>
-#include <cstdio>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -269,53 +268,53 @@ private:
         co_await std::suspend_always{};
         TYieldClock yieldClock;
         while (true) {
-            if (!Connected_) {
-                uint64_t offset = 0;
+            // Catches everything: Drain resumes the writer without checking done(), so it must not end
+            try {
+                if (!Connected_) {
+                    uint64_t offset = 0;
+                    {
+                        std::lock_guard guard(Lock_);
+                        // Without aligned frames the new stream starts at 0 with no filler, as with TNode
+                        if (!WroteAligned_) {
+                            SentBytes_ = 0;
+                        }
+                        offset = SentBytes_;
+                    }
+                    co_await ConnectNode(Poller_, Resolver_, SocketFactory_, HostPort_, Socket_, offset);
+                    Connected_ = true;
+                }
+                size_t size = 0;
                 {
                     std::lock_guard guard(Lock_);
-                    // Without aligned frames the new stream starts at 0 with no filler, as with TNode
-                    if (!WroteAligned_) {
-                        SentBytes_ = 0;
+                    size = std::exchange(Committed_, 0);
+                    if (size == 0) {
+                        // Under the lock: a producer that commits later finds the flag clear in its Drain
+                        Scheduled_.store(false, std::memory_order_release);
+                    } else {
+                        Sending_.Swap(Output_);
+                        SendingDeferred_.swap(Deferred_);
+                        // Counted before the write: a failed write drops these frames, as in TNode
+                        SentBytes_ += size;
                     }
-                    offset = SentBytes_;
                 }
-                co_await ConnectNode(Poller_, Resolver_, SocketFactory_, HostPort_, Socket_, offset);
-                Connected_ = true;
-            }
-            size_t size = 0;
-            {
-                std::lock_guard guard(Lock_);
-                size = std::exchange(Committed_, 0);
                 if (size == 0) {
-                    // Under the lock: a producer that commits later finds the flag clear in its Drain
-                    Scheduled_.store(false, std::memory_order_release);
-                } else {
-                    Sending_.Swap(Output_);
-                    SendingDeferred_.swap(Deferred_);
-                    // Counted before the write: a failed write drops these frames, as in TNode
-                    SentBytes_ += size;
+                    // The loop runs its other coroutines while the writer waits for a Drain
+                    co_await std::suspend_always{};
+                    yieldClock.Restart();
+                    continue;
                 }
-            }
-            if (size == 0) {
-                // The loop runs its other coroutines while the writer waits for a Drain
-                co_await std::suspend_always{};
-                yieldClock.Restart();
-                continue;
-            }
-            WritePayloads(Sending_.Data(), SendingDeferred_);
-            try {
+                WritePayloads(Sending_.Data(), SendingDeferred_);
                 co_await TByteWriter(Socket_).Write(Sending_.Data(), size);
-            } catch (const std::exception& ex) {
-                // Not std::cerr: see ConnectNode
-                std::fprintf(stderr, "Error during draining: %s\n", ex.what());
+                // A write that does not block does not suspend: without this producers on other loops would
+                // keep this loop from its other coroutines. Yield() lets the poller poll first, also when the
+                // timers resumed the writer: ProcessTimers keeps a timer added in its round for the next (#244).
+                if (yieldClock.Due()) {
+                    co_await Poller_.Yield();
+                    yieldClock.Restart();
+                }
+            } catch (...) {
+                NDetail::PrintFailure("TPoolNode", "draining", std::current_exception());
                 Connected_ = false;
-            }
-            // A write that does not block does not suspend: without this producers on other loops would
-            // keep this loop from its other coroutines. Yield() lets the poller poll first, also when the
-            // timers resumed the writer: ProcessTimers keeps a timer added in its round for the next (#244).
-            if (yieldClock.Due()) {
-                co_await Poller_.Yield();
-                yieldClock.Restart();
             }
         }
     }

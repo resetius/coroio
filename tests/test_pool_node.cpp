@@ -61,6 +61,40 @@ void test_pool_node_reconnects_to_dead_peer() {
     RunReconnectsToDeadPeer<TPoller, TPoolSetup<TPoller>>();
 }
 
+// A non-std exception of the socket factory does not end the writer: the node connects again after
+// its back-off, and the only Drain() delivers the frame
+template<typename TPoller>
+void test_pool_node_survives_non_std_connect_error() {
+    TLoop<TPoller> loop;
+    loop.Poller().SetMaxDuration(std::chrono::milliseconds(1));
+    TMessagesFactory factory;
+    const int port = GetFreePort();
+    TPeer<TPoller> peer(loop.Poller(), port);
+    TLoopPool<TPoller> pool(1);
+    TResolver resolver(TAddress{"127.0.0.1", 53}, pool.Poller(0));
+    auto& home = pool.Poller(0);
+    // Home loop only, read after the join
+    std::vector<TTime> attempts;
+    TPoolNode<TPoller> node(pool, 0, factory, resolver, [&home, &attempts](const TAddress& addr) {
+        attempts.push_back(TClock::now());
+        if (attempts.size() == 1) {
+            throw 42;
+        }
+        return typename TPoller::TSocket(home, addr.Domain());
+    }, THostPort("127.0.0.1", port));
+    pool.Start();
+    node.Send(TEnvelope{.Sender = Sender, .Recipient = Recipient, .MessageId = 42});
+    node.Drain();
+    const bool delivered = Pump(loop, [&] { return peer.Accepted() == 1 && peer.Bytes(0).size() == sizeof(THeader); },
+        std::chrono::seconds(10));
+    pool.Stop();
+    pool.Join();
+    ASSERT_TRUE(delivered);
+    ASSERT_EQ(attempts.size(), 2u);
+    // Retried after the 1 s back-off of ConnectNode, not at once
+    ASSERT_GE(attempts[1] - attempts[0], std::chrono::milliseconds(900));
+}
+
 // Like TNode, the node connects at StartConnect() and not before, and then sends what is committed
 template<typename TPoller>
 void test_pool_node_connects_on_request() {
@@ -255,6 +289,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(my_unit_poller, test_pool_node_filler_on_reconnect_equals_node);
     ADD_TEST(my_unit_poller, test_pool_node_unaligned_reconnect_equals_node);
     ADD_TEST(my_unit_poller, test_pool_node_reconnects_to_dead_peer);
+    ADD_TEST(my_unit_poller, test_pool_node_survives_non_std_connect_error);
     ADD_TEST(my_unit_poller, test_pool_node_connects_on_request);
     ADD_TEST(my_unit_poller, test_pool_node_drains_at_once_on_home_loop);
     ADD_TEST(my_unit_poller, test_pool_node_buffers_grow_keeping_frames);
