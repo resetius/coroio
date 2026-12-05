@@ -5,7 +5,9 @@
 #ifdef __linux__
 #include <coroio/backends/uring.hpp>
 #endif
+#include <cstdio>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <fstream>
 
@@ -200,7 +202,13 @@ TFuture<void> TResolver::SenderTask() {
         Inflight[Xid] = req;
         CreatePacket(req.Name, req.Type, buf, &len, Xid);
         Xid = 1 + (Xid + 1) % 65535;
-        co_await TByteWriter(Socket).Write(buf, len);
+        try {
+            co_await TByteWriter(Socket).Write(buf, len);
+        } catch (const std::system_error& ex) {
+            // A UDP send error concerns one datagram, e.g. the refusal of an earlier query, and the
+            // socket stays usable. The request is not sent and times out.
+            std::fprintf(stderr, "TResolver: sending to %s threw: %s\n", DnsAddr.ToString().c_str(), ex.what());
+        }
     }
     co_return;
 }
@@ -232,7 +240,15 @@ void TResolver::ResumeWaiters(TResolveResult&& result, const TResolveRequest& re
 TFuture<void> TResolver::ReceiverTask() {
     char buf[512];
     while (true) {
-        auto size = co_await Socket.ReadSome(buf, sizeof(buf));
+        ssize_t size = 0;
+        try {
+            size = co_await Socket.ReadSome(buf, sizeof(buf));
+        } catch (const std::system_error& ex) {
+            // E.g. ECONNREFUSED, the ICMP port unreachable of an earlier query: reported once, the
+            // socket stays usable. That query times out.
+            std::fprintf(stderr, "TResolver: reading from %s threw: %s\n", DnsAddr.ToString().c_str(), ex.what());
+            continue;
+        }
         if (size < 0) {
             continue;
         }
