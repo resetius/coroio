@@ -9,7 +9,6 @@
 #include <coroio/corochain.hpp>
 #include <coroio/actors/actorsystem.hpp>
 
-#include "ping_actors_io.h"
 #include "ping_actors_pool.h"
 
 #include <cstdint>
@@ -29,9 +28,9 @@ struct TPingMessage<0> {
     // Empty message, no data
 };
 
-// --deferred: a ping whose payload a TThreadedNode writes on its I/O thread and the inbound
-// reads there, as QumirDB does with its data chunks. The sender shares one buffer with all
-// of its pings; a received ping keeps the bytes it was read into.
+// --deferred: a ping whose payload the node writes on the loop that owns its socket and the loop
+// of the inbound connection reads, as QumirDB does with its data chunks. The sender shares one
+// buffer with all of its pings; a received ping keeps the bytes it was read into.
 struct TBulkPing {
     static constexpr TMessageId MessageId = 101;
     static constexpr size_t PayloadAlignment = 16;
@@ -253,8 +252,6 @@ int templatedMain(int argc, char** argv) {
     int inflight = 2;
     int messages = 100000;
     int readerType = 0;
-    int ioThreads = 0;
-    int ioInbound = 1;
     int deferred = 0;
     int threads = 0;
 
@@ -298,28 +295,10 @@ int templatedMain(int argc, char** argv) {
                 std::cerr << "Invalid reader type. Use 0 for TZeroCopyEnvelopeReader or 1 for TZeroCopyEnvelopeReaderV2.\n";
                 return -1;
             }
-        } else if (!strcmp(argv[i], "--io-threads") && i + 1 < argc) {
-            ioThreads = std::stoi(argv[++i]);
-            if (ioThreads < 0 || ioThreads > 2) {
-                std::cerr << "Invalid number of I/O threads. Use 0 (none), 1 (nodes and inbound connections) or 2 (nodes on one, inbound connections on the other).\n";
-                return -1;
-            }
-#ifdef _WIN32
-            if (ioThreads > 0) {
-                std::cerr << "I/O threads are not available on Windows.\n";
-                return -1;
-            }
-#endif
-        } else if (!strcmp(argv[i], "--io-inbound") && i + 1 < argc) {
-            ioInbound = std::stoi(argv[++i]);
-            if (ioInbound < 0 || ioInbound > 1) {
-                std::cerr << "Invalid --io-inbound. Use 1 to read the inbound connections on an I/O thread or 0 to read them on the actor thread.\n";
-                return -1;
-            }
         } else if (!strcmp(argv[i], "--deferred") && i + 1 < argc) {
             deferred = std::stoi(argv[++i]);
             if (deferred < 0 || deferred > 1) {
-                std::cerr << "Invalid --deferred. Use 1 to serialize and read the pings on the I/O threads.\n";
+                std::cerr << "Invalid --deferred. Use 1 to serialize and read the pings on the loops of the sockets.\n";
                 return -1;
             }
         } else if (!strcmp(argv[i], "--threads") && i + 1 < argc) {
@@ -334,7 +313,7 @@ int templatedMain(int argc, char** argv) {
 #endif
         } else if (!strcmp(argv[i], "--help")) {
             std::cout << "Usage: " << argv[0] << " [--node host:port:nodeId] [--node-id id] [--delay ms] [--inflight n] [--messages n] [--message-size size]"
-                << " [--reader-type 0|1] [--io-threads 0|1|2] [--io-inbound 0|1] [--deferred 0|1] [--threads n]\n";
+                << " [--reader-type 0|1] [--deferred 0|1] [--threads n]\n";
             return 0;
         } else if (!strcmp(argv[i], "--method")) {
             if (i + 1 < argc) {
@@ -346,41 +325,14 @@ int templatedMain(int argc, char** argv) {
         }
     }
 
-    if (ioThreads == 2 && !ioInbound) {
-        std::cerr << "--io-threads 2 reads the inbound connections on the second thread.\n";
+    if (deferred && threads == 0) {
+        std::cerr << "--deferred 1 needs --threads.\n";
         return -1;
     }
-    if (deferred && ioThreads == 0 && threads == 0) {
-        std::cerr << "--deferred 1 needs --io-threads 1 or 2, or --threads.\n";
+    if (threads > 0 && readerType != 1) {
+        std::cerr << "--threads reads with --reader-type 1.\n";
         return -1;
     }
-    if (threads > 0 && (ioThreads > 0 || readerType != 1)) {
-        std::cerr << "--threads reads with --reader-type 1 and has no --io-threads.\n";
-        return -1;
-    }
-#ifndef _WIN32
-    // Declared before the actor system: it destroys its nodes first
-    std::unique_ptr<IIoThreads> io;
-    if (ioThreads > 0) {
-        io = MakeIoThreads<TPoller>(ioThreads);
-    }
-#endif
-    auto makeNode = [&](const THostPort& hostPort) -> std::unique_ptr<INode> {
-#ifndef _WIN32
-        if (io) {
-            return io->MakeNode(factory, hostPort);
-        }
-#endif
-        return std::make_unique<TNode<TPoller>>(
-            loop.Poller(),
-            factory,
-            resolver,
-            [&](const TAddress& addr) {
-                return typename TPoller::TSocket(loop.Poller(), addr.Domain());
-            },
-            hostPort
-        );
-    };
 
     std::vector<TNodeId> nodeIds;
     for (auto&& [nodeId, hostPort] : nodes) {
@@ -418,19 +370,20 @@ int templatedMain(int argc, char** argv) {
     for (auto&& [nodeId, hostPort] : nodes) {
         if (nodeId != myNodeId) {
             std::cerr << "Adding node with id: " << nodeId << "\n";
-            sys.AddNode(nodeId, makeNode(hostPort));
+            sys.AddNode(nodeId, std::make_unique<TNode<TPoller>>(
+                loop.Poller(),
+                factory,
+                resolver,
+                [&](const TAddress& addr) {
+                    return typename TPoller::TSocket(loop.Poller(), addr.Domain());
+                },
+                hostPort
+            ));
         }
     }
 
     TAddress address{"::", port};
     auto serve = [&]<typename TEnvelopeReader>() {
-#ifndef _WIN32
-        if (io && ioInbound) {
-            io->ServeInbound(sys, myNodeId, address, readerType, deferred ? &factory : nullptr);
-            sys.ServeOutbound();
-            return;
-        }
-#endif
         typename TPoller::TSocket socket(loop.Poller(), address.Domain());
         socket.Bind(address);
         socket.Listen();
@@ -452,7 +405,7 @@ int templatedMain(int argc, char** argv) {
     auto runner = [&]<size_t MessageSize>() {
         using TPingMessageType = TPingMessage<MessageSize>;
 
-        const TActorId pingActorId = sys.Register(MakePingActor<MessageSize>(factory, deferred, myNodeId == nodeIds.front(), messages, nextNodeId, nodeIds));
+        const TActorId pingActorId = sys.Register(MakePingActor<MessageSize>(factory, false, myNodeId == nodeIds.front(), messages, nextNodeId, nodeIds));
 
         if (myNodeId == nodeIds.front()) {
             auto firstPing = [&]() -> TVoidTask {
@@ -472,28 +425,12 @@ int templatedMain(int argc, char** argv) {
 
     if (!WithMessageSize(messageSize, runner)) {
         std::cerr << "Unsupported message size: " << messageSize << "\n";
-#ifndef _WIN32
-        // As on the normal path: the inbound and the delivery go before the actor system
-        if (io) {
-            io->Stop();
-        }
-#endif
         return -1;
     }
 
-#ifndef _WIN32
-    if (io) {
-        io->Start();
-    }
-#endif
     while (sys.ActorsSize() > 0) {
         loop.Step();
     }
-#ifndef _WIN32
-    if (io && !io->Stop()) {
-        return 1;
-    }
-#endif
 
     return 0;
 }

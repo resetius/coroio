@@ -4,7 +4,6 @@
 #include "messages_factory.hpp"
 #include "node.hpp"
 
-#include <chrono>
 #include <exception>
 #include <functional>
 #include <stdexcept>
@@ -21,12 +20,11 @@ namespace NActors {
  * the types registered with `TMessagesFactory::RegisterDeserializer` are deserialized here, on this
  * loop; an envelope whose deserializer throws is dropped and logged. After 1 ms of reads that did not
  * block the connection lets the loop poll (`TYieldClock`). When the stream ends or fails (logged), it
- * closes the socket.
+ * closes the socket. It reads whenever the socket has bytes: actors may keep zero-copy blobs as long as
+ * they like, so flow control is the application's.
  *
  * `TSink` takes the envelopes:
- * - `bool Full()` — asked before each read: while it is true, the connection does not read, so the
- *   bytes stay in the socket and TCP slows the sender down; it asks again every millisecond;
- * - `void Deliver(TEnvelope&&, size_t bytes)` — every envelope, with the bytes of its frame;
+ * - `void Deliver(TEnvelope&&)` — every envelope;
  * - `void Flush()` — after the envelopes of each read.
  *
  * `logger`, `factory` and `sink` outlive the coroutine.
@@ -42,9 +40,6 @@ TFuture<void> ReadInbound(TSocket& socket, TPollerBase& poller, TNodeId nodeId, 
     TYieldClock yieldClock;
     try {
         while (true) {
-            while (sink.Full()) {
-                co_await poller.Sleep(std::chrono::milliseconds(1));
-            }
             auto buffer = envelopeReader.Acquire(ReadSize);
             auto size = co_await socket.ReadSome(buffer.data(), buffer.size());
             if (size < 0) {
@@ -62,7 +57,6 @@ TFuture<void> ReadInbound(TSocket& socket, TPollerBase& poller, TNodeId nodeId, 
                     }
                     continue;
                 }
-                const size_t bytes = envelope->Blob.Size + sizeof(THeader);
                 if (factory) {
                     try {
                         envelope->Blob = factory->DeserializeFar(envelope->MessageId, std::move(envelope->Blob));
@@ -74,7 +68,7 @@ TFuture<void> ReadInbound(TSocket& socket, TPollerBase& poller, TNodeId nodeId, 
                         continue;
                     }
                 }
-                sink.Deliver(std::move(*envelope), bytes);
+                sink.Deliver(std::move(*envelope));
             }
             sink.Flush();
 

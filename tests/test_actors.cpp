@@ -302,16 +302,6 @@ struct TPongMessage {
     static constexpr TMessageId MessageId = 200;
 };
 
-struct TAllocator {
-    void* Acquire(size_t size) {
-        return ::operator new(size);
-    }
-
-    void Release(void* ptr) {
-        ::operator delete(ptr);
-    }
-};
-
 class TPingActor : public ICoroActor {
 public:
     TFuture<void> CoReceive(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx) override {
@@ -605,18 +595,19 @@ void test_actor_context_register_schedule_cancel(TEngineFactory makeEngine) {
     ASSERT_EQ(values, (std::vector<int>{1, 3}));
 }
 
-struct TFrameStream : IOutputStream {
+// TVectorStream as the IOutputStream that RemoteStream returns
+struct TFrameStream final : IOutputStream, TVectorStream {
     std::span<char> Acquire(size_t size) override {
-        Data.resize(Committed + size);
-        return {Data.data() + Committed, size};
+        return TVectorStream::Acquire(size);
     }
 
     void Commit(size_t size) override {
-        Committed += size;
+        TVectorStream::Commit(size);
     }
 
-    std::vector<char> Data;
-    size_t Committed = 0;
+    uint64_t Offset() const override {
+        return TVectorStream::Offset();
+    }
 };
 
 // An engine other than TActorSystem, with actors and a queue of its own, stepped by hand:
@@ -1546,27 +1537,6 @@ void test_serialize_messages_factory_non_pod() {
     auto mes = DeserializeFar<TWrappedString>(farBlob);
     ASSERT_STREQ(mes.Value.c_str(), "Hello, World!");
 }
-
-// An output stream like TNode's outbound buffer: Acquire reserves, Commit publishes.
-struct TVectorStream {
-    std::vector<char> Data;
-    size_t Committed = 0;
-
-    std::span<char> Acquire(size_t size) {
-        if (Data.size() < Committed + size) {
-            Data.resize(Committed + size);
-        }
-        return {Data.data() + Committed, size};
-    }
-
-    void Commit(size_t size) {
-        Committed += size;
-    }
-
-    uint64_t Offset() const {
-        return Committed;
-    }
-};
 
 void test_serialize_far_inplace_round_trip() {
     TVectorStream stream;
