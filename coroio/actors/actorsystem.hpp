@@ -168,6 +168,9 @@ public:
     }
 
 private:
+    // Logs the exception that is being handled
+    static void Report(const char* where);
+
     void GcIterationSync();
     void ExecuteSync();
     void DrainReadyNodes();
@@ -263,7 +266,11 @@ private:
         if (actorId < Actors.size()) {
             if (auto* actor = Actors[actorId].Actor.get()) {
                 TActorId self{NodeId_, actorId, Actors[actorId].Cookie};
-                actor->BeforeUnregister(MakeContext(self, self));
+                try {
+                    actor->BeforeUnregister(MakeContext(self, self));
+                } catch (...) {
+                    Report("BeforeUnregister");
+                }
             }
             AliveActors--;
             Actors[actorId] = {};

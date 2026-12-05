@@ -982,6 +982,51 @@ void test_actor_lifecycle(TEngineFactory makeEngine) {
     ASSERT_EQ(state.Unregistered.load(), children + 1);
 }
 
+struct THandlerFaults {
+    std::atomic<int> Received = 0;
+    std::atomic<int> Unregistered = 0;
+};
+
+// Throws what is not a std::exception from its first Receive and from BeforeUnregister
+class TNonStdThrower : public IActor {
+public:
+    explicit TNonStdThrower(THandlerFaults& faults)
+        : Faults(faults)
+    { }
+
+    void Receive(TMessageId, TBlob, TActorContext::TPtr) override {
+        if (Faults.Received.fetch_add(1) == 0) {
+            throw 42;
+        }
+    }
+
+    void BeforeUnregister(TActorContext::TPtr) override {
+        Faults.Unregistered.fetch_add(1);
+        throw 43;
+    }
+
+    THandlerFaults& Faults;
+};
+
+// A handler that throws what is not a std::exception is logged, and its actor goes on;
+// the system is destroyed cleanly after that
+void test_non_std_handler_exception(TEngineFactory makeEngine) {
+    THandlerFaults faults;
+    {
+        auto engine = makeEngine();
+        auto& sys = engine->Runtime();
+        const auto id = sys.Register(std::make_unique<TNonStdThrower>(faults));
+        for (int i = 0; i < 3; ++i) {
+            sys.Send<TPingMessage>(TActorId{}, id);
+        }
+        sys.Send<TPoison>(TActorId{}, id);
+        engine->Serve();
+        ASSERT_TRUE(engine->RunUntilIdle());
+    }
+    ASSERT_EQ(faults.Received.load(), 3);
+    ASSERT_EQ(faults.Unregistered.load(), 1);
+}
+
 struct TSeqMessage {
     static constexpr TMessageId MessageId = 435;
     uint32_t Sender = 0;
@@ -3577,6 +3622,7 @@ int main(int argc, char** argv) {
     ADD_TEST(engine_test, test_sync_ping_pong);
     ADD_TEST(engine_test, test_ring_of_actors);
     ADD_TEST(engine_test, test_actor_lifecycle);
+    ADD_TEST(engine_test, test_non_std_handler_exception);
     ADD_TEST(engine_test, test_one_handler_at_a_time_and_sender_fifo);
     ADD_TEST(engine_test, test_causal_order);
     ADD_TEST(engine_test, test_slot_reuse_under_sends);
@@ -3592,6 +3638,7 @@ int main(int argc, char** argv) {
     ADD_TEST(pool_engine_test, test_sync_ping_pong);
     ADD_TEST(pool_engine_test, test_ring_of_actors);
     ADD_TEST(pool_engine_test, test_actor_lifecycle);
+    ADD_TEST(pool_engine_test, test_non_std_handler_exception);
     ADD_TEST(pool_engine_test, test_one_handler_at_a_time_and_sender_fifo);
     ADD_TEST(pool_engine_test, test_causal_order);
     ADD_TEST(pool_engine_test, test_slot_reuse_under_sends);
