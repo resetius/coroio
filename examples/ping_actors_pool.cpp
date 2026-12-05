@@ -7,7 +7,6 @@
 #include <coroio/loop_pool.hpp>
 
 #include <chrono>
-#include <exception>
 #include <iostream>
 #include <memory>
 #include <thread>
@@ -64,12 +63,7 @@ int RunPingPool(int threads, TNodeId nodeId, const std::vector<std::tuple<int, T
     // actors sent last (the poison pills). Best effort, not a guarantee.
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     pool.Stop();
-    try {
-        pool.Join();
-    } catch (const std::exception& e) {
-        std::cerr << "A loop of the pool failed: " << e.what() << "\n";
-        return 1;
-    }
+    pool.Join();
     return 0;
 }
 

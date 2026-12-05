@@ -16,7 +16,6 @@
 #include <atomic>
 #include <bit>
 #include <bitset>
-#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <functional>
@@ -303,15 +302,7 @@ private:
 
     // Logs the exception that is being handled
     static void Report(const char* where) {
-        try {
-            throw;
-        } catch (const std::exception& ex) {
-            // Loops may report at once: one fprintf each, as operator<< on one std::cerr from two
-            // threads is a data race in libc++ (TSan)
-            std::fprintf(stderr, "TPoolActorSystem: %s threw: %s\n", where, ex.what());
-        } catch (...) {
-            std::fprintf(stderr, "TPoolActorSystem: %s threw\n", where);
-        }
+        NDetail::PrintFailure("TPoolActorSystem", where, std::current_exception());
     }
 
     // An exception of the loop's own work, not of a handler: see Work
