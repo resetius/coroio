@@ -5,7 +5,6 @@
 #include "loop_thread.hpp"
 #include "print_failure.hpp"
 
-#include <cstdlib>
 #include <exception>
 
 namespace NNet {
@@ -45,7 +44,8 @@ public:
      *        `TLoopThread::Start()`; it may run on several loops at once. The other loops keep
      *        running, so the default prints the error and aborts: the process would serve on without
      *        the sockets, timers and actors of the failed loop. If the hook returns, `Join()`
-     *        rethrows the exception after `Stop()`.
+     *        rethrows the exception after `Stop()`. A task that throws after it moved to another
+     *        loop, or one started with `Start(nullptr)`, aborts instead and never reaches the hook.
      */
     void Start(TFailureHook onFailure = AbortOnFailure) {
         for (auto& thread : Threads_) {
@@ -113,8 +113,7 @@ public:
 
 private:
     [[noreturn]] static void AbortOnFailure(std::exception_ptr error) {
-        NDetail::PrintFailure("TLoopPool", "a loop", error);
-        std::abort();
+        NDetail::PrintFailureAndAbort("TLoopPool", "a loop", error);
     }
 
     std::vector<std::unique_ptr<TLoopThread<TPoller>>> Threads_;

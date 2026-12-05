@@ -1,12 +1,14 @@
 #pragma once
 
 #include <chrono>
+#include <exception>
 #include <iostream>
 #include <vector>
 #include <map>
 #include <memory>
 #include <queue>
 #include <system_error>
+#include <utility>
 #include <assert.h>
 
 #include "base.hpp"
@@ -347,6 +349,22 @@ public:
         }
     }
     /**
+     * @brief Keeps the exception of a task started with this poller, see TLazyDetachedPolicy.
+     *
+     * Only the first one: `TLoop::Step()` rethrows it at the end of the step, and that ends the loop.
+     */
+    void KeepFailure(std::exception_ptr error) noexcept {
+        if (!Failure_) {
+            Failure_ = std::move(error);
+        }
+    }
+    /// Rethrows the exception kept by KeepFailure(), once.
+    void RethrowFailure() {
+        if (Failure_) [[unlikely]] {
+            std::rethrow_exception(std::exchange(Failure_, nullptr));
+        }
+    }
+    /**
      * @brief Sets the maximum polling duration.
      *
      * @param maxDuration The maximum duration for a poll cycle.
@@ -514,6 +532,7 @@ private:
     }
 
     std::vector<int> Removal_; ///< Per descriptor: index in Changes_ of its last removal in this batch, or -1.
+    std::exception_ptr Failure_; ///< Kept by KeepFailure() until RethrowFailure().
 };
 
 } // namespace NNet
