@@ -2,10 +2,11 @@
 #include <coroio/socket.hpp>
 #include <coroio/sockutils.hpp>
 #include <coroio/promises.hpp>
+#include <coroio/print_failure.hpp>
 #ifdef __linux__
 #include <coroio/backends/uring.hpp>
 #endif
-#include <cstdio>
+#include <cerrno>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -154,6 +155,29 @@ void ParsePacket(uint16_t* xid, std::vector<TAddress>& addresses, char* buf, ssi
     }
 }
 
+// Prints the socket error being handled; true if the task may go on. Only an error of one datagram,
+// e.g. the ICMP port unreachable of an earlier query, is reported once and leaves the socket usable.
+// Another one may persist: every backend throws it before suspending, so the receiver would spin.
+bool ReportSocketError(const std::system_error& ex, const std::string& where) {
+    NDetail::PrintFailure("TResolver", where.c_str(), std::current_exception());
+    switch (ex.code().value()) {
+#ifdef _WIN32
+    // How Windows reports the ICMP errors of UDP datagrams
+    case WSAECONNRESET:
+    case WSAENETRESET:
+#else
+    case ECONNREFUSED:
+    case EHOSTUNREACH:
+    case ENETUNREACH:
+    case EHOSTDOWN:
+    case ENETDOWN:
+#endif
+        return true;
+    default:
+        return false;
+    }
+}
+
 } // namespace
 
 TResolvConf::TResolvConf(const std::string& fn)
@@ -205,9 +229,10 @@ TFuture<void> TResolver::SenderTask() {
         try {
             co_await TByteWriter(Socket).Write(buf, len);
         } catch (const std::system_error& ex) {
-            // A UDP send error concerns one datagram, e.g. the refusal of an earlier query, and the
-            // socket stays usable. The request is not sent and times out.
-            std::fprintf(stderr, "TResolver: sending to %s threw: %s\n", DnsAddr.ToString().c_str(), ex.what());
+            // The request is not sent and times out
+            if (!ReportSocketError(ex, "sending to " + DnsAddr.ToString())) {
+                throw;
+            }
         }
     }
     co_return;
@@ -244,9 +269,10 @@ TFuture<void> TResolver::ReceiverTask() {
         try {
             size = co_await Socket.ReadSome(buf, sizeof(buf));
         } catch (const std::system_error& ex) {
-            // E.g. ECONNREFUSED, the ICMP port unreachable of an earlier query: reported once, the
-            // socket stays usable. That query times out.
-            std::fprintf(stderr, "TResolver: reading from %s threw: %s\n", DnsAddr.ToString().c_str(), ex.what());
+            // The query the error belongs to times out
+            if (!ReportSocketError(ex, "reading from " + DnsAddr.ToString())) {
+                throw;
+            }
             continue;
         }
         if (size < 0) {

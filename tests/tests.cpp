@@ -1176,8 +1176,8 @@ private:
 
 } // namespace
 
-// A refused query (ICMP port unreachable) times out and does not stop the resolver: once a
-// nameserver listens on the port, the next query is answered
+// Refused queries (ICMP port unreachable) time out and stop neither the sender nor the receiver:
+// once a nameserver listens on the port, the next query is answered
 template<typename TPoller>
 void test_resolver_survives_refused_query() {
     TLoop<TPoller> loop;
@@ -1187,32 +1187,36 @@ void test_resolver_survives_refused_query() {
         port = probe.Port();
     }
     TResolver resolver(TAddress{"127.0.0.1", port}, loop.Poller());
-    std::vector<TAddress> addresses;
-    std::string error;
-    auto resolve = [](TResolver& resolver, std::string name, std::vector<TAddress>& addresses, std::string& error) -> TFuture<void> {
+    auto resolve = [](TResolver& resolver, std::string name, std::string& outcome) -> TFuture<void> {
         try {
-            addresses = co_await resolver.Resolve(name);
+            auto addresses = co_await resolver.Resolve(name);
+            outcome = addresses.size() == 1 ? addresses[0].ToString() : std::to_string(addresses.size()) + " addresses";
         } catch (const std::exception& ex) {
-            error = ex.what();
+            outcome = ex.what();
         }
     };
 
-    TFuture<void> refused = resolve(resolver, "refused.test", addresses, error);
-    while (!refused.done()) {
+    // Back to back, without a step of the loop: on Linux the refusal of the first query is reported
+    // to the write of the second, and the refusal of the third to a read
+    std::string first, second, third;
+    TFuture<void> firstQuery = resolve(resolver, "first.test", first);
+    TFuture<void> secondQuery = resolve(resolver, "second.test", second);
+    TFuture<void> thirdQuery = resolve(resolver, "third.test", third);
+    while (!firstQuery.done() || !secondQuery.done() || !thirdQuery.done()) {
         loop.Step();
     }
-    ASSERT_EQ(error, "Timeout");
+    ASSERT_EQ(first, "Timeout");
+    ASSERT_EQ(second, "Timeout");
+    ASSERT_EQ(third, "Timeout");
 
     TFakeNameserver nameserver(port);
-    error.clear();
-    TFuture<void> answered = resolve(resolver, "answered.test", addresses, error);
-    while (!answered.done()) {
+    std::string answered;
+    TFuture<void> answeredQuery = resolve(resolver, "answered.test", answered);
+    while (!answeredQuery.done()) {
         loop.Step();
         nameserver.Serve();
     }
-    ASSERT_EQ(error, "");
-    ASSERT_EQ(addresses.size(), 1u);
-    ASSERT_EQ(addresses[0].ToString(), "10.1.2.3:0");
+    ASSERT_EQ(answered, "10.1.2.3:0");
 }
 #endif
 
