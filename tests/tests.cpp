@@ -1220,21 +1220,24 @@ void ssl_handshake_failure(bool dropOnError) {
     int failed = 0;
     TFuture<void> h2 = [](TSocket& server, TSslContext& ctx, bool dropOnError, int& failed) -> TFuture<void>
     {
-        auto sslServer = TSslSocket(std::move((co_await server.Accept()).value()), ctx);
+        std::optional<TSslSocket<TSocket>> sslServer;
+        sslServer.emplace(std::move((co_await server.Accept()).value()), ctx);
         try {
-            co_await sslServer.AcceptHandshake();
+            co_await sslServer->AcceptHandshake();
         } catch (const std::exception&) { }
 
         char buf[16];
-        auto reader = sslServer.ReadSome(buf, sizeof(buf));
-        auto writer = sslServer.WriteSome("x", 1);
+        auto reader = sslServer->ReadSome(buf, sizeof(buf));
+        auto writer = sslServer->WriteSome("x", 1);
         try {
             co_await reader;
         } catch (const std::exception&) {
             failed++;
         }
         if (dropOnError) {
-            // Destroys the waiting writer and the socket while the waiters are being resumed.
+            // While the waiters are being resumed, destroy the socket with the writer
+            // still waiting, then the writer.
+            sslServer.reset();
             co_return;
         }
         try {
@@ -1244,7 +1247,7 @@ void ssl_handshake_failure(bool dropOnError) {
         }
 
         // A later call fails at once, also on a moved socket.
-        auto moved = std::move(sslServer);
+        auto moved = std::move(*sslServer);
         try {
             co_await moved.ReadSome(buf, sizeof(buf));
         } catch (const std::exception&) {
