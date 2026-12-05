@@ -20,9 +20,9 @@ TActorSystem
   ├── DelayedMessages        priority queue of scheduled envelopes
   │
   └── Nodes[]                remote node connections (distributed mode only)
-        └── TNode<TPoller>
-              ├── OutputBuffer   serialized outbound bytes
-              └── Connector/Drainer  TFuture<void> coroutines
+        └── TNode<TPoller>       a TBasicNode with no lock and a direct wake
+              ├── Output/Sending  two buffers of frames, swapped by the writer
+              └── Writer          TFuture<void> coroutine: connects, fills the deferred payloads, writes
 
 Loop: loop.Step()
   → TActorSystem::ExecuteSync()   drain ReadyActors, call Receive per message

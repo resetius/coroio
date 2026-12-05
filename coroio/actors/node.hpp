@@ -183,7 +183,7 @@ TFuture<void> ConnectNode(TPoller& poller, TResolver& resolver, const std::funct
             co_return;
         } catch (...) {
             // Also a non-std exception, e.g. of the socket factory: it waits for the back-off too, or
-            // TPoolNode would retry it at once
+            // the writer of the node would retry it at once
             NDetail::PrintFailure("ConnectNode", ("connecting to " + hostPort.ToString()).c_str(), std::current_exception());
         }
         co_await poller.Sleep(std::chrono::milliseconds(1000));
@@ -269,18 +269,20 @@ public:
         FrameEnvelope(*this, Factory_, std::move(envelope), Committed_, Deferred_);
     }
 
-    std::span<char> Acquire(size_t size) override {
+    // Final, here and in Commit and Offset: FrameEnvelope gets *this as a TBasicNode, and without it
+    // the three calls of each untyped Send are virtual (3 more indirect calls with clang 21, #330)
+    std::span<char> Acquire(size_t size) final {
         Output_.Reserve(Committed_, Committed_ + size);
         const std::span<char> buf(Output_.Data() + Committed_, size);
         PoisonAcquired(buf);
         return buf;
     }
 
-    void Commit(size_t size) override {
+    void Commit(size_t size) final {
         Committed_ += size;
     }
 
-    uint64_t Offset() const override {
+    uint64_t Offset() const final {
         // Only writers of aligned frames ask for the offset, so the unaligned path stays as is
         WroteAligned_ = true;
         return SentBytes_ + Committed_;
@@ -322,9 +324,6 @@ protected:
         , Wake_(std::forward<TWakeArgs>(wakeArgs)...)
         , Writer_(Write())
     { }
-
-    // Producer side
-    TLock Lock_;
 
 private:
     // Starts in the constructor and waits until the first StartConnect or Drain; Drain resumes each of
@@ -375,12 +374,18 @@ private:
                 // A write that does not block does not suspend: without this producers on other loops would
                 // keep this loop from its other coroutines. Yield() lets the poller poll first, also when the
                 // timers resumed the writer: ProcessTimers keeps a timer added in its round for the next (#244).
+                // On one thread (TNode) no producer commits while the writer writes, so the clock protects
+                // nothing there; it costs ~2.4 Ir per message (rpi5, io0 0 B), too little for a policy.
                 if (yieldClock.Due()) {
                     co_await Poller_.Yield();
                     yieldClock.Restart();
                 }
             } catch (...) {
-                NDetail::PrintFailure("node", ("writing to " + HostPort_.ToString()).c_str(), std::current_exception());
+                // Not even the message may leave the loop (it allocates): Drain would resume an ended writer
+                try {
+                    NDetail::PrintFailure("node", ("writing to " + HostPort_.ToString()).c_str(), std::current_exception());
+                } catch (...) {
+                }
                 Connected_ = false;
             }
         }
@@ -392,6 +397,15 @@ private:
     std::function<TSocket(TAddress&)> SocketFactory_;
     THostPort HostPort_;
 
+    // Before the lock and the frames: the flag of a pool node shares the line that a producer has just
+    // held for its frame, so a Drain from another loop does not take the line of the writer (#330)
+    TWake Wake_;
+
+protected:
+    // Producer side
+    TLock Lock_;
+
+private:
     // Producer side, under Lock_
     // Not zero-filled: every byte below Committed_ is written before it is sent, the payload holes by the writer
     TOutputBuffer Output_;
@@ -408,7 +422,6 @@ private:
     TSocket Socket_;
     TOutputBuffer Sending_;
     std::vector<TDeferredPayload> SendingDeferred_;
-    TWake Wake_;
     // Last: it starts in the constructor and is destroyed first
     TFuture<void> Writer_;
 };

@@ -3,10 +3,6 @@
 
 #include <stdexcept>
 
-#ifdef Yield
-#undef Yield
-#endif
-
 namespace NNet {
 namespace NActors {
 
