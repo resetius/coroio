@@ -595,18 +595,19 @@ void test_actor_context_register_schedule_cancel(TEngineFactory makeEngine) {
     ASSERT_EQ(values, (std::vector<int>{1, 3}));
 }
 
-struct TFrameStream : IOutputStream {
+// TVectorStream as the IOutputStream that RemoteStream returns
+struct TFrameStream final : IOutputStream, TVectorStream {
     std::span<char> Acquire(size_t size) override {
-        Data.resize(Committed + size);
-        return {Data.data() + Committed, size};
+        return TVectorStream::Acquire(size);
     }
 
     void Commit(size_t size) override {
-        Committed += size;
+        TVectorStream::Commit(size);
     }
 
-    std::vector<char> Data;
-    size_t Committed = 0;
+    uint64_t Offset() const override {
+        return TVectorStream::Offset();
+    }
 };
 
 // An engine other than TActorSystem, with actors and a queue of its own, stepped by hand:

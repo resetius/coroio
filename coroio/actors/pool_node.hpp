@@ -26,7 +26,7 @@ namespace NActors {
 // Not std::mutex: glibc's lock and unlock cost 100 instructions per frame on the rpi5 (callgrind,
 // 0 B ping with --threads 1), this one about 10. A waiter spins and yields its thread, never sleeps:
 // a holder preempted inside a frame keeps its waiters spinning until it runs again. Fine for short
-// holds; to be measured with Q3, where threads outside the pool send too.
+// holds: qdbd does not send to nodes from outside the pool, and its chunks go as blobs via TPoolNode::Send.
 class TFrameLock {
 public:
     void lock() noexcept {
