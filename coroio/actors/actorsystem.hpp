@@ -268,7 +268,11 @@ private:
         if (actorId < Actors.size()) {
             if (auto* actor = Actors[actorId].Actor.get()) {
                 TActorId self{NodeId_, actorId, Actors[actorId].Cookie};
-                actor->BeforeUnregister(MakeContext(self, self));
+                try {
+                    actor->BeforeUnregister(MakeContext(self, self));
+                } catch (...) {
+                    Report("BeforeUnregister");
+                }
             }
             AliveActors--;
             Actors[actorId] = {};

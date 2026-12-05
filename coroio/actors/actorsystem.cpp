@@ -161,7 +161,13 @@ void TActorSystem::ExecuteSync() {
                 break;
             }
             auto ctx = MakeContext(envelope.Sender, envelope.Recipient);
-            actor->Receive(envelope.MessageId, std::move(envelope.Blob), std::move(ctx));
+            // Any type, per handler: the next message still runs, and no exception ends YieldCoroutine_,
+            // which would free its frame under the handle that ~TActorSystem destroys
+            try {
+                actor->Receive(envelope.MessageId, std::move(envelope.Blob), std::move(ctx));
+            } catch (...) {
+                Report("Receive");
+            }
             if (Actors[actorId].Pending.raw()) [[unlikely]] {
                 break;
             }
