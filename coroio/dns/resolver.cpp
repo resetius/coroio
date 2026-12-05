@@ -165,6 +165,8 @@ bool ReportSocketError(const std::system_error& ex, const std::string& where) {
     // How Windows reports the ICMP errors of UDP datagrams
     case WSAECONNRESET:
     case WSAENETRESET:
+    case WSAEHOSTUNREACH:
+    case WSAENETUNREACH:
 #else
     case ECONNREFUSED:
     case EHOSTUNREACH:
