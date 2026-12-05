@@ -11,8 +11,8 @@ namespace NActors {
  * @brief Serializers and deserializers of message types, by message id.
  *
  * - `RegisterSerializer<T>` lets a node write `T` to the wire.
- * - `RegisterPayloadWriter<T>` also lets a `TPoolNode` write the payloads of Near objects
- *   of `T` on the loop that owns its socket; that loop does not read the factory for it.
+ * - `RegisterPayloadWriter<T>` also lets a node write the payloads of Near objects of `T`
+ *   in its writer, on the loop that owns its socket; the writer does not read the factory for it.
  * - `RegisterDeserializer<T>` lets the loop that reads an inbound connection of
  *   `TPoolActorSystem::Serve` build `T`.
  *
@@ -52,7 +52,7 @@ public:
     }
 
     /**
-     * @brief `RegisterSerializer<T>`, and a `TPoolNode` writes the payloads of Near objects of `T` on the loop that owns its socket.
+     * @brief `RegisterSerializer<T>`, and a node writes the payloads of Near objects of `T` on the loop that owns its socket.
      *
      * The node takes `SerializedSize` in `Send` and calls `SerializeTo` later, on the loop
      * that owns its socket, where it then destroys the object. So for `T`:
@@ -143,7 +143,7 @@ private:
         size_t PayloadAlignment = 1;
     };
     std::vector<THandler> Handlers_;
-    // Apart from Handlers_, so the code of TNode that reads it does not change
+    // Apart from Handlers_, whose entries SerializeFar and PayloadAlignment read, so those stay small
     std::vector<TPayloadWriter> Writers_;
     std::vector<TBlob(*)(TBlob&&)> Readers_;
 };

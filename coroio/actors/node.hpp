@@ -11,13 +11,16 @@
 #include <coroio/sockutils.hpp>
 
 #include <chrono>
+#include <coroutine>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace NNet {
@@ -55,7 +58,7 @@ struct TDeferredPayload {
 
 /**
  * @brief Frames `envelope` into `stream`; the payload of a Near object of a type with a payload
- *        writer is left to `deferred`, unless it is null.
+ *        writer is left to `deferred`.
  *
  * The frame keeps its place among the frames around it, with a hole for the payload that
  * `WritePayloads` fills later. All other payloads are serialized here.
@@ -65,7 +68,7 @@ struct TDeferredPayload {
  *         and what sizing or serializing the payload throws; nothing is committed then.
  */
 template<typename TStream>
-void FrameEnvelope(TStream& stream, TMessagesFactory& factory, TEnvelope&& envelope, size_t position, std::vector<TDeferredPayload>* deferred) {
+void FrameEnvelope(TStream& stream, TMessagesFactory& factory, TEnvelope&& envelope, size_t position, std::vector<TDeferredPayload>& deferred) {
     // Empty blobs skip the factory and its compile-time check of the id
     if (envelope.MessageId > MaxMessageId) [[unlikely]] {
         throw std::invalid_argument("message id " + std::to_string(envelope.MessageId)
@@ -76,11 +79,11 @@ void FrameEnvelope(TStream& stream, TMessagesFactory& factory, TEnvelope&& envel
     uint32_t payload = 0;
     const TMessagesFactory::TPayloadWriter* writer = nullptr;
     if (blob.Size > 0) {
-        if (deferred && blob.Type == TBlob::PointerType::Near) {
+        if (blob.Type == TBlob::PointerType::Near) {
             writer = factory.PayloadWriter(envelope.MessageId);
         }
         if (writer) {
-            // Sized here: an invalid object throws to the sender, as with TNode
+            // Sized here: an invalid object throws to the sender, as one serialized here would
             payload = writer->Size(blob);
         } else {
             // TODO: a blob already in Far form (a received non-POD message Forward-ed to another
@@ -104,7 +107,7 @@ void FrameEnvelope(TStream& stream, TMessagesFactory& factory, TEnvelope&& envel
     std::memcpy(buf.data(), &data, sizeof(data));
     std::memset(buf.data() + sizeof(data), 0, padding);
     if (writer) {
-        deferred->push_back(TDeferredPayload{
+        deferred.push_back(TDeferredPayload{
             .Offset = position + sizeof(data) + padding,
             .Size = payload,
             .Write = writer->Write,
@@ -182,19 +185,249 @@ TFuture<void> ConnectNode(TPoller& poller, TResolver& resolver, const std::funct
     }
 }
 
+/// The producer lock of a `TNode`: the single-thread engine is its only producer.
+struct TNoLock {
+    void lock() noexcept {
+    }
+
+    void unlock() noexcept {
+    }
+};
+
+/// How `Drain` wakes the writer of a `TNode`: at once, on the thread of the single-thread engine.
+class TDirectWake {
+public:
+    /// True if the writer waits for a wake, which the caller then gives with `Wake`
+    bool Schedule() noexcept {
+        return !std::exchange(Scheduled_, true);
+    }
+
+    /// The writer has found nothing to write, under the producer lock, and is about to wait
+    void Idle() noexcept {
+        Scheduled_ = false;
+    }
+
+    void Wake(std::coroutine_handle<> writer) {
+        writer.resume();
+    }
+
+private:
+    bool Scheduled_ = false;
+};
+
 /**
- * @brief Concrete `INode` implementation for a single remote actor-system endpoint.
+ * @brief `INode` of an actor engine: producers write frames, and a writer coroutine writes the socket.
  *
- * Maintains a persistent TCP connection to `hostPort`, reconnecting with a 1 s
- * back-off on failure. Outbound messages are accumulated in a growable buffer (`TOutputBuffer`) and
- * flushed by `Drain()` once the connection is established.
+ * The node has two sides:
+ *
+ * - **Producer side** — under `TLock`. `Send` takes the lock itself; a writer of one frame
+ *   (`SerializeFarInplace`) holds it across `Offset`, `Acquire` and `Commit`. Frames go into one
+ *   growing buffer.
+ * - **Writer** — a coroutine on `poller`. It connects, takes all committed frames at once (two buffers
+ *   swap under the lock), writes the deferred payloads into their frames and the bytes to the socket,
+ *   and looks again. It waits for `Drain` when there is nothing to write.
+ *
+ * `Drain` wakes the writer through `TWake`, unless it runs or is woken already. The node connects at
+ * the first `StartConnect` or `Drain`, and committed frames go out with the next write. It reconnects
+ * with a 1 s back-off; a failed write drops the frames being written; once a frame with
+ * `PayloadAlignment` has been written, a reconnected stream starts with a filler frame (see `WriteFiller`),
+ * and before that it starts at offset 0.
+ *
+ * `Send` defers the serialization of a Near object of a type registered with
+ * `TMessagesFactory::RegisterPayloadWriter`: it frames the object with a hole for its payload, and the
+ * writer fills the hole with `SerializeTo` and destroys the object. All other payloads are serialized
+ * in `Send`. The buffers grow without zero-filling (`TOutputBuffer`): every byte of a frame is written
+ * before it is sent.
+ *
+ * `TNode` is the node of the single-thread engine (`TActorSystem`), `TPoolNode` the one of a `TLoopPool`.
+ *
+ * @tparam TLock BasicLockable guarding the producer side.
+ * @tparam TWake How `Drain` wakes the writer, see `TDirectWake`.
+ */
+template<typename TPoller, typename TLock, typename TWake>
+class TBasicNode : public INode {
+public:
+    using TSocket = typename TPoller::TSocket;
+
+    /// Destroys the writer first: a pending write reads `Sending_` and a pending connect uses `Socket_`,
+    /// and on io_uring the kernel keeps reading them until the coroutine's destructor has cancelled
+    /// the operation. This must not depend on the member declaration order.
+    ~TBasicNode() {
+        Writer_ = TFuture<void>();
+    }
+
+    TBasicNode(const TBasicNode&) = delete;
+    TBasicNode& operator=(const TBasicNode&) = delete;
+
+    void Send(TEnvelope&& envelope) override {
+        std::lock_guard guard(Lock_);
+        FrameEnvelope(*this, Factory_, std::move(envelope), Committed_, Deferred_);
+    }
+
+    std::span<char> Acquire(size_t size) override {
+        Output_.Reserve(Committed_, Committed_ + size);
+        const std::span<char> buf(Output_.Data() + Committed_, size);
+        PoisonAcquired(buf);
+        return buf;
+    }
+
+    void Commit(size_t size) override {
+        Committed_ += size;
+    }
+
+    uint64_t Offset() const override {
+        // Only writers of aligned frames ask for the offset, so the unaligned path stays as is
+        WroteAligned_ = true;
+        return SentBytes_ + Committed_;
+    }
+
+    /// The writer connects before it looks for frames
+    void StartConnect() override {
+        Drain();
+    }
+
+    /// Not under the producer lock: the writer may run at once and take it
+    void Drain() override {
+        if (Wake_.Schedule()) {
+            Wake_.Wake(Writer_.raw());
+        }
+    }
+
+    THostPort GetHostPort() const override {
+        return HostPort_;
+    }
+
+protected:
+    /**
+     * @param poller        Poller of the writer.
+     * @param factory       Serializes messages to their Far (wire) form; read by `Send`, under the lock.
+     * @param resolver      DNS resolver on `poller`.
+     * @param socketFactory Creates a socket on `poller` given a resolved `TAddress`.
+     * @param hostPort      Remote host and port to connect to.
+     * @param wakeArgs      Construct the `TWake`.
+     */
+    template<typename... TWakeArgs>
+    TBasicNode(TPoller& poller, TMessagesFactory& factory, TResolver& resolver,
+        const std::function<TSocket(const TAddress&)>& socketFactory, const THostPort& hostPort, TWakeArgs&&... wakeArgs)
+        : Poller_(poller)
+        , Factory_(factory)
+        , Resolver_(resolver)
+        , SocketFactory_(socketFactory)
+        , HostPort_(hostPort)
+        , Wake_(std::forward<TWakeArgs>(wakeArgs)...)
+        , Writer_(Write())
+    { }
+
+    // Producer side
+    TLock Lock_;
+
+private:
+    // Starts in the constructor and waits until the first StartConnect or Drain; Drain resumes each of
+    // its waits exactly once.
+    TFuture<void> Write() {
+        co_await std::suspend_always{};
+        TYieldClock yieldClock;
+        while (true) {
+            // Catches everything: Drain resumes the writer without checking done(), so it must not end
+            try {
+                if (!Connected_) {
+                    uint64_t offset = 0;
+                    {
+                        std::lock_guard guard(Lock_);
+                        // Without aligned frames the new stream starts at 0 with no filler, as before PayloadAlignment
+                        if (!WroteAligned_) {
+                            SentBytes_ = 0;
+                        }
+                        offset = SentBytes_;
+                    }
+                    // The queued frames are padded for the old stream offset: the filler gives them the
+                    // same offsets mod MaxPayloadAlignment in the new stream, and they stay as is
+                    co_await ConnectNode(Poller_, Resolver_, SocketFactory_, HostPort_, Socket_, offset);
+                    Connected_ = true;
+                }
+                size_t size = 0;
+                {
+                    std::lock_guard guard(Lock_);
+                    size = std::exchange(Committed_, 0);
+                    if (size == 0) {
+                        // Under the lock: a producer that commits later finds the writer idle in its Drain
+                        Wake_.Idle();
+                    } else {
+                        Sending_.Swap(Output_);
+                        SendingDeferred_.swap(Deferred_);
+                        // Counted before the write: a failed write drops these frames
+                        SentBytes_ += size;
+                    }
+                }
+                if (size == 0) {
+                    // The loop runs its other coroutines while the writer waits for a Drain
+                    co_await std::suspend_always{};
+                    yieldClock.Restart();
+                    continue;
+                }
+                WritePayloads(Sending_.Data(), SendingDeferred_);
+                co_await TByteWriter(Socket_).Write(Sending_.Data(), size);
+                // A write that does not block does not suspend: without this producers on other loops would
+                // keep this loop from its other coroutines. Yield() lets the poller poll first, also when the
+                // timers resumed the writer: ProcessTimers keeps a timer added in its round for the next (#244).
+                if (yieldClock.Due()) {
+                    co_await Poller_.Yield();
+                    yieldClock.Restart();
+                }
+            } catch (...) {
+                NDetail::PrintFailure("node", ("writing to " + HostPort_.ToString()).c_str(), std::current_exception());
+                Connected_ = false;
+            }
+        }
+    }
+
+    TPoller& Poller_;
+    TMessagesFactory& Factory_;
+    TResolver& Resolver_;
+    std::function<TSocket(TAddress&)> SocketFactory_;
+    THostPort HostPort_;
+
+    // Producer side, under Lock_
+    // Not zero-filled: every byte below Committed_ is written before it is sent, the payload holes by the writer
+    TOutputBuffer Output_;
+    size_t Committed_ = 0;
+    std::vector<TDeferredPayload> Deferred_;
+    // Frame bytes handed to sockets, without the filler; congruent to the stream offset of Output_ mod
+    // MaxPayloadAlignment, also after a reconnect (see the filler in Write)
+    uint64_t SentBytes_ = 0;
+    // Set by Offset(): from then on a reconnect keeps SentBytes_ and writes a filler
+    mutable bool WroteAligned_ = false;
+
+    // Writer side, on poller only
+    bool Connected_ = false;
+    TSocket Socket_;
+    TOutputBuffer Sending_;
+    std::vector<TDeferredPayload> SendingDeferred_;
+    TWake Wake_;
+    // Last: it starts in the constructor and is destroyed first
+    TFuture<void> Writer_;
+};
+
+/**
+ * @brief The node of the single-thread engine (`TActorSystem`): a `TBasicNode` on one loop.
+ *
+ * The thread of that loop is its only producer, so the producer side takes no lock, and `Drain`
+ * runs the writer at once.
+ *
+ * @code
+ * TActorSystem sys(&loop.Poller(), 1);
+ * sys.AddNode(2, std::make_unique<TNode<TDefaultPoller>>(loop.Poller(), factory, resolver,
+ *     [&](const TAddress& addr) { return TDefaultPoller::TSocket(loop.Poller(), addr.Domain()); },
+ *     THostPort("host", 9002)));
+ * @endcode
  *
  * @tparam TPoller Poller type (e.g. `TDefaultPoller`); determines the socket type.
  */
 template<typename TPoller>
-class TNode final : public INode {
+class TNode final : public TBasicNode<TPoller, TNoLock, TDirectWake> {
 public:
     using TSocket = typename TPoller::TSocket;
+
     /**
      * @brief Constructs a TNode but does not connect immediately.
      *
@@ -207,128 +440,8 @@ public:
      * @param hostPort      Remote host and port to connect to.
      */
     TNode(TPoller& poller, TMessagesFactory& factory, TResolver& resolver, const std::function<TSocket(const TAddress&)>& socketFactory, const THostPort& hostPort)
-        : Poller(poller)
-        , Factory(factory)
-        , Resolver(resolver)
-        , SocketFactory(socketFactory)
-        , HostPort(hostPort)
+        : TBasicNode<TPoller, TNoLock, TDirectWake>(poller, factory, resolver, socketFactory, hostPort)
     { }
-
-    /// Destroys the coroutines first: a pending write reads `SendBuffer` and a pending
-    /// connect uses `Socket`, and on io_uring the kernel keeps reading them until the
-    /// coroutine's destructor has cancelled the operation. This must not depend on the
-    /// member declaration order.
-    ~TNode() {
-        Drainer = TFuture<void>();
-        Connector = TFuture<void>();
-    }
-
-    // TODO: remove me, envelope needed only for local actors
-    void Send(TEnvelope&& envelope) override {
-        // No deferred payloads: every payload is serialized here
-        FrameEnvelope(*this, Factory, std::move(envelope), CommittedBytes, nullptr);
-    }
-
-    std::span<char> Acquire(size_t size) override {
-        OutputBuffer.Reserve(CommittedBytes, CommittedBytes + size);
-        const std::span<char> buf(OutputBuffer.Data() + CommittedBytes, size);
-        PoisonAcquired(buf);
-        return buf;
-    }
-
-    void Commit(size_t size) override {
-        CommittedBytes += size;
-    }
-
-    uint64_t Offset() const override {
-        // Only writers of aligned frames ask for the offset, so the unaligned path stays as is
-        WroteAligned = true;
-        return SentBytes + CommittedBytes;
-    }
-
-    void StartConnect() override {
-        if (!Connected) {
-            Connect();
-            return;
-        }
-    }
-
-    void Drain() override {
-        StartConnect();
-        StartDrain();
-    }
-
-    THostPort GetHostPort() const override {
-        return HostPort;
-    }
-
-private:
-    void StartDrain() {
-        if (Connected && (!Drainer.raw() || Drainer.done())) {
-            Drainer = DoDrain();
-        }
-    }
-
-    TFuture<void> DoDrain() {
-        try {
-            while (CommittedBytes > 0) {
-                SendBuffer.Swap(OutputBuffer);
-                auto readSize = CommittedBytes;
-                CommittedBytes = 0;
-                SentBytes += readSize;
-                co_await TByteWriter(Socket).Write(SendBuffer.Data(), readSize);
-            }
-            co_return;
-        } catch (const std::exception& ex) {
-            std::cerr << "Error during draining: " << ex.what() << "\n";
-            Connect();
-            co_return;
-        }
-    }
-
-    void Connect() {
-        if (Connector.raw() && !Connector.done()) {
-            return;
-        }
-
-        Connector = DoConnect();
-    }
-
-    TFuture<void> DoConnect() {
-        Connected = false;
-        // Without aligned frames the new stream starts at 0 with no filler, as before PayloadAlignment
-        if (!WroteAligned) {
-            SentBytes = 0;
-        }
-        // The queued frames are padded for the old stream offset: the filler gives them
-        // the same offsets mod MaxPayloadAlignment in the new stream, and they stay as is.
-        co_await ConnectNode(Poller, Resolver, SocketFactory, HostPort, Socket, SentBytes);
-        Connected = true;
-        // Nothing calls Drain() again for bytes queued while connecting (or left after a send error).
-        if (CommittedBytes > 0) {
-            StartDrain();
-        }
-        co_return;
-    }
-
-    bool Connected = false;
-    TFuture<void> Drainer;
-    TFuture<void> Connector;
-    TSocket Socket;
-
-    TPoller& Poller;
-    TMessagesFactory& Factory;
-    TResolver& Resolver;
-    std::function<TSocket(TAddress&)> SocketFactory;
-    THostPort HostPort;
-    TOutputBuffer OutputBuffer;
-    size_t CommittedBytes = 0;
-    // Frame bytes handed to sockets, without the filler; congruent to the stream offset of
-    // OutputBuffer mod MaxPayloadAlignment, also after a reconnect (see the filler in DoConnect)
-    uint64_t SentBytes = 0;
-    // Set by Offset(): from then on a reconnect keeps SentBytes and writes a filler
-    mutable bool WroteAligned = false;
-    TOutputBuffer SendBuffer;
 };
 
 } // namespace NActors
