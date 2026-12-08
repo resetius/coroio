@@ -240,8 +240,6 @@ private:
     /// Reaps the posted completions, except the one of @p op, whose result goes to @p result.
     bool Reap(TOperation& op, int* result);
 
-    int RingFd_; ///< File descriptor for the io_uring.
-    int EpollFd_; ///< Epoll file descriptor (for integration with epoll).
     struct io_uring Ring_; ///< The io_uring structure.
     NDetail::TCompletions Completions_; ///< Completions not delivered yet.
     std::vector<unsigned> Operations_; ///< Per descriptor: operations posted whose completion is not taken yet.

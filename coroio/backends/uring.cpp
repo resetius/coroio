@@ -19,17 +19,9 @@ TUring::TUring(int queueSize)
 { }
 
 TUring::TUring(int queueSize, int completionQueueSize)
-    : RingFd_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK))
-    , EpollFd_(epoll_create1(EPOLL_CLOEXEC))
-    , Buffer_(32768)
+    : Buffer_(32768)
 {
     int err;
-    if (RingFd_ < 0) {
-        throw std::system_error(errno, std::generic_category(), "eventfd");
-    }
-    if (EpollFd_ < 0) {
-        throw std::system_error(errno, std::generic_category(), "epoll_create1");
-    }
     int entries = std::max(queueSize, 2); // a close takes two SQEs
     io_uring_params params = {};
     params.flags = IORING_SETUP_CQSIZE;
@@ -37,17 +29,6 @@ TUring::TUring(int queueSize, int completionQueueSize)
     if ((err = io_uring_queue_init_params(entries, &Ring_, &params)) < 0) {
         throw std::system_error(-err, std::generic_category(), "io_uring_queue_init");
     }
-
-//        if ((err = io_uring_register_eventfd(&Ring_, RingFd_)) < 0) {
-//            throw std::system_error(-err, std::generic_category(), "io_uring_register_eventfd");
-//        }
-
-//        epoll_event eev = {};
-//        eev.data.fd = RingFd_;
-//        eev.events  = EPOLLIN;
-//        if (epoll_ctl(EpollFd_, EPOLL_CTL_ADD, eev.data.fd, &eev) < 0) {
-//            throw std::system_error(errno, std::generic_category(), "epoll_ctl");
-//        }
 
 //        iovec iov = {.iov_base = Buffer_.data(), .iov_len = Buffer_.size() };
 //        if ((err = io_uring_register_buffers(&Ring_, &iov, 1)) < 0) {
@@ -58,8 +39,6 @@ TUring::TUring(int queueSize, int completionQueueSize)
 TUring::~TUring() {
     io_uring_submit(&Ring_); // best effort: closes prepared by a Wait() that threw
     io_uring_queue_exit(&Ring_);
-    close(RingFd_);
-    close(EpollFd_);
 }
 
 void TUring::Read(int fd, void* buf, int size, TOperation& op) {
@@ -252,21 +231,6 @@ int TUring::Wait(timespec ts) {
     if (Completions_.Carry()) {
         ts = {0, 0}; // completions are ready already, do not block
     }
-
-//        int nfds = 0;
-//        int timeout = 1000; // ms
-//        epoll_event outEvents[1];
-
-//        while ((nfds =  epoll_wait(EpollFd_, &outEvents[0], 1, timeout)) < 0) {
-//            if (errno != EINTR) {
-//                throw std::system_error(errno, std::generic_category(), "epoll_wait");
-//            }
-//        }
-
-//        if (nfds == 1) {
-//            eventfd_t v;
-//            eventfd_read(RingFd_, &v);
-//        }
 
     struct __kernel_timespec kts = {ts.tv_sec, ts.tv_nsec};
     if ((err = io_uring_submit_and_wait_timeout(&Ring_, &cqe, 1, &kts, nullptr)) < 0) {
