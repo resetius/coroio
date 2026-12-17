@@ -5,6 +5,7 @@
 #include "loop_thread.hpp"
 #include "print_failure.hpp"
 
+#include <atomic>
 #include <exception>
 
 namespace NNet {
@@ -91,9 +92,11 @@ public:
         return Threads_[index]->Poller();
     }
 
+    /// Starts `task` on the next loop in round-robin order. Any thread.
     void Submit(TFuture<void, TLazyDetachedPolicy>&& task) {
-        Threads_[NextThread_]->Submit(std::move(task));
-        NextThread_ = (NextThread_ + 1) % Threads_.size();
+        const auto ticket = NextThread_.fetch_add(1, std::memory_order_relaxed);
+        const auto index = ticket % Threads_.size();
+        Submit(index, std::move(task));
     }
 
     /// Starts `task` on loop `index`, see `TLoopThread::Submit()`. Any thread.
@@ -117,7 +120,7 @@ private:
     }
 
     std::vector<std::unique_ptr<TLoopThread<TPoller>>> Threads_;
-    size_t NextThread_ = 0;
+    std::atomic<size_t> NextThread_ = 0;
 };
 
 } // namespace NNet
