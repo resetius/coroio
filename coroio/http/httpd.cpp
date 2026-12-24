@@ -39,9 +39,21 @@ std::string UrlDecode(const std::string& str) {
     return result;
 }
 
+// RFC 9110: a field name is a token (section 5.1); a value has no CR, LF or NUL (section 5.5).
+bool IsTokenChar(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos;
+}
+
 // Header or trailer field lines, each ending with CRLF.
 void AppendFields(std::string& out, const TResponseHeaders& fields) {
     for (const auto& [name, value] : fields) {
+        if (name.empty() || !std::all_of(name.begin(), name.end(), IsTokenChar)) {
+            throw std::invalid_argument("invalid HTTP field name: '" + name + "'");
+        }
+        if (value.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
+            throw std::invalid_argument("invalid HTTP field value of " + name);
+        }
         out += name + ": " + value + "\r\n";
     }
 }
@@ -338,13 +350,13 @@ TFuture<void> TResponse::SendHeaders() {
     if (HeadersSent_) {
         co_return;
     }
-    HeadersSent_ = true;
 
     auto it = kHttpReasons.find(StatusCode_);
     std::string_view reason = it != kHttpReasons.end() ? it->second : "Unknown";
     std::string headerStr = "HTTP/1.1 " + std::to_string(StatusCode_) + " " + std::string(reason) + "\r\n";
     AppendFields(headerStr, Headers_);
     headerStr += "\r\n";
+    HeadersSent_ = true;
 
     co_await CompleteWrite(headerStr.data(), headerStr.size());
 
@@ -364,16 +376,22 @@ TFuture<void> TResponse::SendHeaders() {
 }
 
 bool TResponse::IsClosed() const {
-    return IsClosed_ || (Chunked_ && !LastChunkSent_);
+    return IsClosed_;
+}
+
+bool TResponse::IsComplete() const {
+    return !Chunked_ || LastChunkSent_;
 }
 
 TFuture<void> TResponse::WriteBodyChunk(const char* data, size_t size) {
     // if chunked => send chunk size + \r\n + data + \r\n
     // else => send part of body
     if (Chunked_) {
-        // A zero-length chunk is the last one in chunked framing.
+        if (LastChunkSent_) {
+            throw std::logic_error("WriteBodyChunk: the chunked body has ended");
+        }
+        // A zero-length chunk would be the last one.
         if (size == 0) {
-            co_await WriteLastChunk();
             co_return;
         }
         char chunkHeader[24];
@@ -388,7 +406,10 @@ TFuture<void> TResponse::WriteBodyChunk(const char* data, size_t size) {
 
 TFuture<void> TResponse::WriteLastChunk(const TResponseHeaders& trailers) {
     if (!Chunked_) {
-        throw std::logic_error("WriteLastChunk: the body is not chunked");
+        throw std::logic_error("WriteLastChunk: no chunked body was started by SendHeaders()");
+    }
+    if (LastChunkSent_) {
+        throw std::logic_error("WriteLastChunk: the chunked body has ended");
     }
     std::string lastChunk = "0\r\n";
     AppendFields(lastChunk, trailers);

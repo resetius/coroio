@@ -186,23 +186,32 @@ public:
      * Call it after `SetStatus`/`SetHeader` and before any body write, except
      * when `WriteBodyFull` is the only body write: it sends the headers itself.
      * A repeated call has no effect.
+     *
+     * @throws std::invalid_argument if a header name is not a token or a value
+     *         holds CR, LF or NUL (RFC 9110, sections 5.1 and 5.5); nothing is sent.
      */
     TFuture<void> SendHeaders();
     /**
      * @brief Writes `data` as one chunk using Transfer-Encoding: chunked.
      *
      * Call `SendHeaders()` first (without a `Content-Length` header). Repeat for
-     * each chunk, then end the body with `WriteLastChunk()`; a zero `size` ends
-     * it too.
+     * each chunk, then end the body with `WriteLastChunk()`. A zero `size` writes
+     * nothing, as a zero-length chunk would end the body.
+     *
+     * @throws std::logic_error after the last chunk of a chunked body.
      */
     TFuture<void> WriteBodyChunk(const char* data, size_t size);
     /**
      * @brief Ends a chunked body: writes the zero-length last chunk and `trailers`.
      *
-     * Announce the trailer names with a `Trailer` header before `SendHeaders()`.
-     * The connection then serves the next request.
+     * Call it after `SendHeaders()` with `Transfer-Encoding: chunked`, and
+     * announce the trailer names with a `Trailer` header. Nothing may be written
+     * after it. On HTTP/1.1 without `Connection: close` the server then reads the
+     * next request on the connection.
      *
-     * @throws std::logic_error if the body is not chunked.
+     * @throws std::logic_error if no chunked body was started, or after the last chunk.
+     * @throws std::invalid_argument if a trailer name is not a token or a value
+     *         holds CR, LF or NUL (RFC 9110, sections 5.1 and 5.5).
      */
     TFuture<void> WriteLastChunk(const TResponseHeaders& trailers = {});
     /**
@@ -214,13 +223,15 @@ public:
      * ends with the last chunk.
      */
     TFuture<void> WriteBodyFull(const std::string& data);
-    /**
-     * @brief Returns `true` if the connection closes after this response.
-     *
-     * It does after a `Connection: close` header, and after a chunked body that
-     * was not ended, whose client cannot find the end of the response.
-     */
+    /// Returns `true` if the connection has been closed or an error occurred.
     bool IsClosed() const;
+    /**
+     * @brief Returns `false` while a chunked body has not been ended by its last chunk.
+     *
+     * The client of an incomplete response cannot find its end, so the server
+     * closes the connection after the handler.
+     */
+    bool IsComplete() const;
     /// Returns the status code set via `SetStatus` (default 200).
     int StatusCode() const {
         return StatusCode_;
@@ -349,7 +360,7 @@ private:
                 TResponse response(bodyWriter);
                 co_await Router.HandleRequest(request, response);
                 Log(request, response, clientString);
-                if (response.IsClosed() || request.RequireConnectionClose()) {
+                if (response.IsClosed() || !response.IsComplete() || request.RequireConnectionClose()) {
                     break;
                 }
             }

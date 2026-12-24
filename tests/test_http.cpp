@@ -268,8 +268,10 @@ void test_http_response_handling_chunked() {
     [](TResponse& response) -> TVoidTask {
         co_await response.SendHeaders();
         co_await response.WriteBodyChunk("Hello, ", 7);
+        // An empty chunk writes nothing: it does not end the body
+        co_await response.WriteBodyChunk("", 0);
         co_await response.WriteBodyChunk("World!", 6);
-        co_await response.WriteBodyChunk("", 0); // final chunk
+        co_await response.WriteLastChunk();
     } (response);
 
     std::string expectedResponse =
@@ -297,14 +299,14 @@ void test_http_response_handling_last_chunk_with_trailers() {
     response.SetHeader("Transfer-Encoding", "chunked");
     response.SetHeader("Trailer", "X-Rows, X-Seconds");
 
-    bool closedBeforeEnd = false;
-    [](TResponse& response, bool& closedBeforeEnd) -> TVoidTask {
+    bool completeBeforeEnd = true;
+    [](TResponse& response, bool& completeBeforeEnd) -> TVoidTask {
         co_await response.SendHeaders();
         co_await response.WriteBodyChunk("Hello", 5);
         // Not ended yet: the client could not find the end of this response
-        closedBeforeEnd = response.IsClosed();
+        completeBeforeEnd = response.IsComplete();
         co_await response.WriteLastChunk({{"X-Rows", "1"}, {"X-Seconds", "0.5"}});
-    } (response, closedBeforeEnd);
+    } (response, completeBeforeEnd);
 
     std::string expectedResponse =
         "HTTP/1.1 200 OK\r\n"
@@ -318,8 +320,92 @@ void test_http_response_handling_last_chunk_with_trailers() {
         "X-Seconds: 0.5\r\n"
         "\r\n";
     ASSERT_STREQ(responseData.c_str(), expectedResponse.c_str());
-    ASSERT_TRUE(closedBeforeEnd);
+    ASSERT_FALSE(completeBeforeEnd);
+    ASSERT_TRUE(response.IsComplete());
     ASSERT_FALSE(response.IsClosed());
+}
+
+namespace {
+
+// True if `write` throws E when awaited.
+template<typename E>
+bool Throws(std::function<TFuture<void>()> write) {
+    bool thrown = false;
+    [](std::function<TFuture<void>()>& write, bool& thrown) -> TVoidTask {
+        try {
+            co_await write();
+        } catch (const E&) {
+            thrown = true;
+        }
+    } (write, thrown);
+    return thrown;
+}
+
+} // namespace
+
+void test_http_response_handling_last_chunk_misuse() {
+    std::string responseData;
+    auto writer = [&](const void* data, size_t size) -> TFuture<ssize_t> {
+        responseData.append(static_cast<const char*>(data), size);
+        co_return size;
+    };
+
+    // A body that is not chunked has no last chunk
+    TResponse plain(writer);
+    plain.SetHeader("Content-Length", "0");
+    ASSERT_TRUE(Throws<std::logic_error>([&] { return plain.WriteLastChunk(); }));
+    ASSERT_TRUE(responseData.empty());
+    ASSERT_TRUE(Throws<std::logic_error>([&] { return [](TResponse& r) -> TFuture<void> {
+        co_await r.SendHeaders();
+        co_await r.WriteLastChunk();
+    }(plain); }));
+
+    // Nothing may follow the last chunk: a keep-alive client would read it as the next response
+    responseData.clear();
+    TResponse chunked(writer);
+    chunked.SetHeader("Transfer-Encoding", "chunked");
+    [](TResponse& response) -> TVoidTask {
+        co_await response.WriteBodyFull("a");
+    } (chunked);
+    const std::string ended = responseData;
+    ASSERT_TRUE(ended.ends_with("1\r\na\r\n0\r\n\r\n"));
+    ASSERT_TRUE(Throws<std::logic_error>([&] { return chunked.WriteBodyChunk("b", 1); }));
+    ASSERT_TRUE(Throws<std::logic_error>([&] { return chunked.WriteBodyChunk("", 0); }));
+    ASSERT_TRUE(Throws<std::logic_error>([&] { return chunked.WriteLastChunk(); }));
+    ASSERT_STREQ(responseData.c_str(), ended.c_str());
+}
+
+void test_http_response_field_validation() {
+    std::string responseData;
+    auto writer = [&](const void* data, size_t size) -> TFuture<ssize_t> {
+        responseData.append(static_cast<const char*>(data), size);
+        co_return size;
+    };
+
+    // CR or LF in a value would split the response
+    TResponse badHeader(writer);
+    badHeader.SetHeader("X-Note", "a\r\n\r\nHTTP/1.1 200 OK");
+    ASSERT_TRUE(Throws<std::invalid_argument>([&] { return badHeader.SendHeaders(); }));
+    ASSERT_TRUE(responseData.empty());
+
+    TResponse response(writer);
+    response.SetHeader("Transfer-Encoding", "chunked");
+    [](TResponse& response) -> TVoidTask {
+        co_await response.SendHeaders();
+    } (response);
+    const std::string headers = responseData;
+    for (const auto& [name, value] : std::vector<std::pair<std::string, std::string>>{
+        {"X-Error", "bad\r\n\r\nHTTP/1.1 200 OK"}, {"X-Error", std::string("a\0b", 3)}, {"", "v"}, {"X Error", "v"}})
+    {
+        ASSERT_TRUE(Throws<std::invalid_argument>([&] { return response.WriteLastChunk({{name, value}}); })) << name;
+    }
+    // Nothing was written, and the body can still end
+    ASSERT_STREQ(responseData.c_str(), headers.c_str());
+    ASSERT_FALSE(response.IsComplete());
+    [](TResponse& response) -> TVoidTask {
+        co_await response.WriteLastChunk({{"X-Error", "line one\tline two"}});
+    } (response);
+    ASSERT_STREQ(responseData.c_str(), (headers + "0\r\nX-Error: line one\tline two\r\n\r\n").c_str());
 }
 
 void test_http_response_handling_chunked_body_full() {
@@ -346,7 +432,7 @@ void test_http_response_handling_chunked_body_full() {
         "0\r\n"
         "\r\n";
     ASSERT_STREQ(responseData.c_str(), expectedResponse.c_str());
-    ASSERT_FALSE(response.IsClosed());
+    ASSERT_TRUE(response.IsComplete());
 }
 
 void test_http_headers_case_insensitive() {
@@ -841,6 +927,8 @@ int main(int argc, char** argv) {
     ADD_TEST(unit_test, test_http_response_handling_chunked);
     ADD_TEST(unit_test, test_http_response_handling_last_chunk_with_trailers);
     ADD_TEST(unit_test, test_http_response_handling_chunked_body_full);
+    ADD_TEST(unit_test, test_http_response_handling_last_chunk_misuse);
+    ADD_TEST(unit_test, test_http_response_field_validation);
     ADD_TEST(unit_test, test_byte_reader_read_until_split_two_chunks);
     ADD_TEST(unit_test, test_byte_reader_read_until_byte_by_byte);
     ADD_TEST(unit_test, test_byte_reader_read_until_1024_boundary);
