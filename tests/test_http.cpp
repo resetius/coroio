@@ -286,6 +286,69 @@ void test_http_response_handling_chunked() {
     ASSERT_STREQ(responseData.c_str(), expectedResponse.c_str());
 }
 
+void test_http_response_handling_last_chunk_with_trailers() {
+    std::string responseData;
+    auto writer = [&](const void* data, size_t size) -> TFuture<ssize_t> {
+        responseData.append(static_cast<const char*>(data), size);
+        co_return size;
+    };
+
+    TResponse response(writer);
+    response.SetHeader("Transfer-Encoding", "chunked");
+    response.SetHeader("Trailer", "X-Rows, X-Seconds");
+
+    bool closedBeforeEnd = false;
+    [](TResponse& response, bool& closedBeforeEnd) -> TVoidTask {
+        co_await response.SendHeaders();
+        co_await response.WriteBodyChunk("Hello", 5);
+        // Not ended yet: the client could not find the end of this response
+        closedBeforeEnd = response.IsClosed();
+        co_await response.WriteLastChunk({{"X-Rows", "1"}, {"X-Seconds", "0.5"}});
+    } (response, closedBeforeEnd);
+
+    std::string expectedResponse =
+        "HTTP/1.1 200 OK\r\n"
+        "Trailer: X-Rows, X-Seconds\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "5\r\n"
+        "Hello\r\n"
+        "0\r\n"
+        "X-Rows: 1\r\n"
+        "X-Seconds: 0.5\r\n"
+        "\r\n";
+    ASSERT_STREQ(responseData.c_str(), expectedResponse.c_str());
+    ASSERT_TRUE(closedBeforeEnd);
+    ASSERT_FALSE(response.IsClosed());
+}
+
+void test_http_response_handling_chunked_body_full() {
+    std::string responseData;
+    auto writer = [&](const void* data, size_t size) -> TFuture<ssize_t> {
+        responseData.append(static_cast<const char*>(data), size);
+        co_return size;
+    };
+
+    TResponse response(writer);
+    response.SetHeader("Transfer-Encoding", "chunked");
+
+    [](TResponse& response) -> TVoidTask {
+        co_await response.WriteBodyFull("Hi");
+    } (response);
+
+    // The full body ends with the last chunk
+    std::string expectedResponse =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "2\r\n"
+        "Hi\r\n"
+        "0\r\n"
+        "\r\n";
+    ASSERT_STREQ(responseData.c_str(), expectedResponse.c_str());
+    ASSERT_FALSE(response.IsClosed());
+}
+
 void test_http_headers_case_insensitive() {
     std::string headerPart =
         "POST /x HTTP/1.1\r\n"
@@ -604,6 +667,99 @@ void test_http_write_body_full() {
     ASSERT_STREQ(fetch("/").c_str(), expected.c_str());
 }
 
+// A chunked body ended with WriteLastChunk keeps the connection for the next request;
+// one the handler leaves unended closes it, so its client sees an incomplete response.
+void test_http_server_chunked_keep_alive() {
+    using TSocket = TDefaultPoller::TSocket;
+
+    struct TRouter : IRouter {
+        TFuture<void> HandleRequest(TRequest& request, TResponse& response) override {
+            response.SetHeader("Transfer-Encoding", "chunked");
+            if (request.Uri().Path() == "/ended") {
+                response.SetHeader("Trailer", "X-Rows");
+                co_await response.SendHeaders();
+                co_await response.WriteBodyChunk("hello", 5);
+                co_await response.WriteLastChunk({{"X-Rows", "1"}});
+            } else {
+                co_await response.SendHeaders();
+                co_await response.WriteBodyChunk("partial", 7);
+            }
+        }
+    } router;
+
+    TLoop<TDefaultPoller> loop;
+    auto& poller = loop.Poller();
+
+    TAddress serverAddr{"127.0.0.1", GetFreePort()};
+    TSocket listener(poller, serverAddr.Domain());
+    listener.Bind(serverAddr);
+    listener.Listen();
+
+    TWebServer<TSocket> server(std::move(listener), router);
+    {
+        // The detached accept loop never finishes, its frame is intentionally left suspended
+#if defined(__SANITIZE_ADDRESS__) && defined(__linux__)
+        __lsan::ScopedDisabler lsanDisabler;
+#endif
+        server.Start();
+    }
+
+    const std::string ended =
+        "HTTP/1.1 200 OK\r\n"
+        "Trailer: X-Rows\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "5\r\n"
+        "hello\r\n"
+        "0\r\n"
+        "X-Rows: 1\r\n"
+        "\r\n";
+    const std::string unended =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "7\r\n"
+        "partial\r\n";
+
+    TSocket client(poller, serverAddr.Domain());
+    std::string first, second;
+    auto task = [](TSocket& client, TAddress& addr, const std::string& ended, std::string& first, std::string& second)
+        -> TFuture<void>
+    {
+        co_await client.Connect(addr);
+        TByteWriter writer(client);
+        char buf[1024];
+        const std::string request1 = "GET /ended HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        co_await writer.Write(request1.data(), request1.size());
+        while (first.size() < ended.size()) {
+            auto n = co_await client.ReadSome(buf, sizeof(buf));
+            if (n <= 0) {
+                co_return;
+            }
+            first.append(buf, n);
+        }
+        // The same connection: the first response has ended
+        const std::string request2 = "GET /unended HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        co_await writer.Write(request2.data(), request2.size());
+        // Until the server closes the connection
+        while (true) {
+            auto n = co_await client.ReadSome(buf, sizeof(buf));
+            if (n <= 0) {
+                break;
+            }
+            second.append(buf, n);
+        }
+    }(client, serverAddr, ended, first, second);
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!task.done() && std::chrono::steady_clock::now() < deadline) {
+        loop.Step();
+    }
+    ASSERT_TRUE(task.done());
+    ASSERT_STREQ(first.c_str(), ended.c_str());
+    ASSERT_STREQ(second.c_str(), unended.c_str());
+}
+
 // A handler that waits for its client to hang up, as one that stops work nobody
 // waits for. Pollers without remote hang-up reports throw instead.
 template<typename TPoller>
@@ -683,6 +839,8 @@ int main(int argc, char** argv) {
     ADD_TEST(unit_test, test_http_response_headers_case_insensitive);
     ADD_TEST(unit_test, test_http_response_handling_basic);
     ADD_TEST(unit_test, test_http_response_handling_chunked);
+    ADD_TEST(unit_test, test_http_response_handling_last_chunk_with_trailers);
+    ADD_TEST(unit_test, test_http_response_handling_chunked_body_full);
     ADD_TEST(unit_test, test_byte_reader_read_until_split_two_chunks);
     ADD_TEST(unit_test, test_byte_reader_read_until_byte_by_byte);
     ADD_TEST(unit_test, test_byte_reader_read_until_1024_boundary);
@@ -690,6 +848,7 @@ int main(int argc, char** argv) {
     ADD_TEST(unit_test, test_byte_reader_read_until_empty_delimiter);
     ADD_TEST(unit_test, test_http_write_body_full);
     ADD_TEST(unit_test, test_http_server_header_split_between_writes);
+    ADD_TEST(unit_test, test_http_server_chunked_keep_alive);
     RegisterTest("test_http_server_wait_hang_up", "TSelect", test_http_server_wait_hang_up<TSelect>);
 #if defined(__APPLE__) || defined(__FreeBSD__)
     RegisterTest("test_http_server_wait_hang_up", "TKqueue", test_http_server_wait_hang_up<TKqueue>);

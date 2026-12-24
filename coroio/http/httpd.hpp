@@ -164,6 +164,7 @@ private:
  * response.SetHeader("Transfer-Encoding", "chunked");
  * co_await response.SendHeaders();
  * co_await response.WriteBodyChunk(data, size);
+ * co_await response.WriteLastChunk();
  * @endcode
  *
  * `SetStatus` and `SetHeader` must be called **before** the headers are sent
@@ -191,19 +192,34 @@ public:
      * @brief Writes `data` as one chunk using Transfer-Encoding: chunked.
      *
      * Call `SendHeaders()` first (without a `Content-Length` header). Repeat for
-     * each chunk; the final zero-length chunk is sent automatically when the
-     * connection closes.
+     * each chunk, then end the body with `WriteLastChunk()`; a zero `size` ends
+     * it too.
      */
     TFuture<void> WriteBodyChunk(const char* data, size_t size);
+    /**
+     * @brief Ends a chunked body: writes the zero-length last chunk and `trailers`.
+     *
+     * Announce the trailer names with a `Trailer` header before `SendHeaders()`.
+     * The connection then serves the next request.
+     *
+     * @throws std::logic_error if the body is not chunked.
+     */
+    TFuture<void> WriteLastChunk(const TResponseHeaders& trailers = {});
     /**
      * @brief Writes the full body, sending the headers first if they were not sent yet.
      *
      * If `SendHeaders()` has not been called, sets `Content-Length` to the body
      * size (unless `Content-Length` or `Transfer-Encoding` is already set) and
-     * sends the headers. If it has, only the body is written.
+     * sends the headers. If it has, only the body is written. A chunked body
+     * ends with the last chunk.
      */
     TFuture<void> WriteBodyFull(const std::string& data);
-    /// Returns `true` if the connection has been closed or an error occurred.
+    /**
+     * @brief Returns `true` if the connection closes after this response.
+     *
+     * It does after a `Connection: close` header, and after a chunked body that
+     * was not ended, whose client cannot find the end of the response.
+     */
     bool IsClosed() const;
     /// Returns the status code set via `SetStatus` (default 200).
     int StatusCode() const {
@@ -217,6 +233,7 @@ private:
     TResponseHeaders Headers_;
     bool HeadersSent_ = false;
     bool Chunked_ = false;
+    bool LastChunkSent_ = false;
     bool IsClosed_ = false;
     std::function<TFuture<ssize_t>(const void*, size_t)> Writer_;
 };

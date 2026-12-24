@@ -1,5 +1,6 @@
 #include "httpd.hpp"
 
+#include <stdexcept>
 #include <system_error>
 
 namespace NNet
@@ -36,6 +37,13 @@ std::string UrlDecode(const std::string& str) {
     }
 
     return result;
+}
+
+// Header or trailer field lines, each ending with CRLF.
+void AppendFields(std::string& out, const TResponseHeaders& fields) {
+    for (const auto& [name, value] : fields) {
+        out += name + ": " + value + "\r\n";
+    }
 }
 
 } // namespace
@@ -335,9 +343,7 @@ TFuture<void> TResponse::SendHeaders() {
     auto it = kHttpReasons.find(StatusCode_);
     std::string_view reason = it != kHttpReasons.end() ? it->second : "Unknown";
     std::string headerStr = "HTTP/1.1 " + std::to_string(StatusCode_) + " " + std::string(reason) + "\r\n";
-    for (const auto& header : Headers_) {
-        headerStr += header.first + ": " + header.second + "\r\n";
-    }
+    AppendFields(headerStr, Headers_);
     headerStr += "\r\n";
 
     co_await CompleteWrite(headerStr.data(), headerStr.size());
@@ -358,23 +364,37 @@ TFuture<void> TResponse::SendHeaders() {
 }
 
 bool TResponse::IsClosed() const {
-    return IsClosed_;
+    return IsClosed_ || (Chunked_ && !LastChunkSent_);
 }
 
 TFuture<void> TResponse::WriteBodyChunk(const char* data, size_t size) {
     // if chunked => send chunk size + \r\n + data + \r\n
     // else => send part of body
     if (Chunked_) {
+        // A zero-length chunk is the last one in chunked framing.
+        if (size == 0) {
+            co_await WriteLastChunk();
+            co_return;
+        }
         char chunkHeader[24];
         int n = std::snprintf(chunkHeader, sizeof(chunkHeader), "%zx\r\n", size);
         co_await CompleteWrite(chunkHeader, n);
-        if (size > 0) {
-            co_await CompleteWrite(data, size);
-        }
+        co_await CompleteWrite(data, size);
         co_await CompleteWrite("\r\n", 2);
     } else {
         co_await CompleteWrite(data, size);
     }
+}
+
+TFuture<void> TResponse::WriteLastChunk(const TResponseHeaders& trailers) {
+    if (!Chunked_) {
+        throw std::logic_error("WriteLastChunk: the body is not chunked");
+    }
+    std::string lastChunk = "0\r\n";
+    AppendFields(lastChunk, trailers);
+    lastChunk += "\r\n";
+    co_await CompleteWrite(lastChunk.data(), lastChunk.size());
+    LastChunkSent_ = true;
 }
 
 TFuture<void> TResponse::WriteBodyFull(const std::string& data) {
@@ -393,6 +413,7 @@ TFuture<void> TResponse::WriteBodyFull(const std::string& data) {
             co_await WriteBodyChunk(data.data() + offset, toSend);
             offset += toSend;
         }
+        co_await WriteLastChunk();
     } else {
         // If not chunked, we can send the data all at once
         co_await CompleteWrite(data.data(), data.size());

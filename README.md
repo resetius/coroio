@@ -220,7 +220,7 @@ TAddress addr = co_await THostPort("example.com", 80).Resolve(resolver);
 TWebServer<TSocket>          accept loop + per-connection handler
 IRouter                      implement HandleRequest(TRequest&, TResponse&)
 TRequest                     method, URI, headers, body (Content-Length or chunked), WaitHangUp
-TResponse                    SetStatus, SetHeader, SendHeaders, WriteBodyFull / WriteBodyChunk
+TResponse                    SetStatus, SetHeader, SendHeaders, WriteBodyFull / WriteBodyChunk + WriteLastChunk (trailers)
 TUri                         path, query parameters, fragment
 ```
 
@@ -231,7 +231,8 @@ struct MyRouter : NNet::IRouter {
         res.SetHeader("Content-Type", "text/plain");
         co_await res.SendHeaders();
         co_await res.WriteBodyFull("hello");
-        // or streaming: co_await res.WriteBodyChunk(data, size);
+        // or streaming (Transfer-Encoding: chunked): co_await res.WriteBodyChunk(data, size);
+        // as often as needed, then co_await res.WriteLastChunk();
     }
 };
 
