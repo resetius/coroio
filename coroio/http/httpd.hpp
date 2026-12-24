@@ -164,6 +164,7 @@ private:
  * response.SetHeader("Transfer-Encoding", "chunked");
  * co_await response.SendHeaders();
  * co_await response.WriteBodyChunk(data, size);
+ * co_await response.WriteLastChunk();
  * @endcode
  *
  * `SetStatus` and `SetHeader` must be called **before** the headers are sent
@@ -185,26 +186,52 @@ public:
      * Call it after `SetStatus`/`SetHeader` and before any body write, except
      * when `WriteBodyFull` is the only body write: it sends the headers itself.
      * A repeated call has no effect.
+     *
+     * @throws std::invalid_argument if a header name is not a token or a value
+     *         holds CR, LF or NUL (RFC 9110, sections 5.1 and 5.5); nothing is sent.
      */
     TFuture<void> SendHeaders();
     /**
      * @brief Writes `data` as one chunk using Transfer-Encoding: chunked.
      *
      * Call `SendHeaders()` first (without a `Content-Length` header). Repeat for
-     * each chunk; the final zero-length chunk is sent automatically when the
-     * connection closes.
+     * each chunk, then end the body with `WriteLastChunk()`. A zero `size` writes
+     * nothing, as a zero-length chunk would end the body.
+     *
+     * @throws std::logic_error after the last chunk of a chunked body.
      */
     TFuture<void> WriteBodyChunk(const char* data, size_t size);
+    /**
+     * @brief Ends a chunked body: writes the zero-length last chunk and `trailers`.
+     *
+     * Call it after `SendHeaders()` with `Transfer-Encoding: chunked`, and
+     * announce the trailer names with a `Trailer` header. Nothing may be written
+     * after it. On HTTP/1.1 without `Connection: close` the server then reads the
+     * next request on the connection.
+     *
+     * @throws std::logic_error if no chunked body was started, or after the last chunk.
+     * @throws std::invalid_argument if a trailer name is not a token or a value
+     *         holds CR, LF or NUL (RFC 9110, sections 5.1 and 5.5).
+     */
+    TFuture<void> WriteLastChunk(const TResponseHeaders& trailers = {});
     /**
      * @brief Writes the full body, sending the headers first if they were not sent yet.
      *
      * If `SendHeaders()` has not been called, sets `Content-Length` to the body
      * size (unless `Content-Length` or `Transfer-Encoding` is already set) and
-     * sends the headers. If it has, only the body is written.
+     * sends the headers. If it has, only the body is written. A chunked body
+     * ends with the last chunk.
      */
     TFuture<void> WriteBodyFull(const std::string& data);
     /// Returns `true` if the connection has been closed or an error occurred.
     bool IsClosed() const;
+    /**
+     * @brief Returns `false` while a chunked body has not been ended by its last chunk.
+     *
+     * The client of an incomplete response cannot find its end, so the server
+     * closes the connection after the handler.
+     */
+    bool IsComplete() const;
     /// Returns the status code set via `SetStatus` (default 200).
     int StatusCode() const {
         return StatusCode_;
@@ -217,6 +244,7 @@ private:
     TResponseHeaders Headers_;
     bool HeadersSent_ = false;
     bool Chunked_ = false;
+    bool LastChunkSent_ = false;
     bool IsClosed_ = false;
     std::function<TFuture<ssize_t>(const void*, size_t)> Writer_;
 };
@@ -332,7 +360,7 @@ private:
                 TResponse response(bodyWriter);
                 co_await Router.HandleRequest(request, response);
                 Log(request, response, clientString);
-                if (response.IsClosed() || request.RequireConnectionClose()) {
+                if (response.IsClosed() || !response.IsComplete() || request.RequireConnectionClose()) {
                     break;
                 }
             }
