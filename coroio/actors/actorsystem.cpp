@@ -65,18 +65,19 @@ void TActorSystem::ScheduleFlush(TNodeId nodeId, TNodeState& state) {
 void TActorSystem::Send(TActorId sender, TActorId recipient, TMessageId messageId, TBlob blob)
 {
     if (recipient.NodeId() != NodeId_) {
-        auto& maybeRemote = Nodes[recipient.NodeId()];
-        if (!maybeRemote.Node) {
+        // AddNode sizes Nodes to the largest id added: an id past its end was never added
+        auto* maybeRemote = recipient.NodeId() < Nodes.size() ? &Nodes[recipient.NodeId()] : nullptr;
+        if (!maybeRemote || !maybeRemote->Node) {
             std::cerr << "Cannot send message to actor on different node: " << recipient.ToString() << "\n";
             return;
         }
-        maybeRemote.Node->Send(TEnvelope{
+        maybeRemote->Node->Send(TEnvelope{
             .Sender = sender,
             .Recipient = recipient,
             .MessageId = messageId,
             .Blob = std::move(blob)
         });
-        ScheduleFlush(recipient.NodeId(), maybeRemote);
+        ScheduleFlush(recipient.NodeId(), *maybeRemote);
         return;
     }
     auto to = recipient.ActorId();
@@ -108,16 +109,17 @@ void TActorSystem::Send(TActorId sender, TActorId recipient, TMessageId messageI
 }
 
 IOutputStream* TActorSystem::RemoteStream(TActorId recipient) {
-    auto& maybeRemote = Nodes[recipient.NodeId()];
-    if (!maybeRemote.Node) {
+    // AddNode sizes Nodes to the largest id added: an id past its end was never added
+    auto* maybeRemote = recipient.NodeId() < Nodes.size() ? &Nodes[recipient.NodeId()] : nullptr;
+    if (!maybeRemote || !maybeRemote->Node) {
         if (Logger_) {
             Logger_("Cannot send message to actor on different node: " + recipient.ToString());
         }
         return nullptr;
     }
     // The flush runs from the loop, after the caller has written its frame.
-    ScheduleFlush(recipient.NodeId(), maybeRemote);
-    return maybeRemote.Node.get();
+    ScheduleFlush(recipient.NodeId(), *maybeRemote);
+    return maybeRemote->Node.get();
 }
 
 void TActorSystem::DropLocalMessage(TActorId recipient) {

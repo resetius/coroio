@@ -2840,6 +2840,96 @@ void test_far_message_across_yield() {
     ASSERT_STREQ(received[1].c_str(), "tail");
 }
 
+// A node that only records what is sent to it
+class TRecordingNode final : public INode {
+public:
+    void Send(TEnvelope&& envelope) override {
+        Sent.push_back(envelope.Recipient);
+    }
+
+    void StartConnect() override { }
+
+    void Drain() override { }
+
+    THostPort GetHostPort() const override {
+        return THostPort("127.0.0.1", 0);
+    }
+
+    std::span<char> Acquire(size_t size) override {
+        Frame.resize(size);
+        return {Frame.data(), size};
+    }
+
+    void Commit(size_t size) override {
+        Committed += size;
+    }
+
+    std::vector<TActorId> Sent;
+    std::string Frame;
+    size_t Committed = 0;
+};
+
+// The remote branch of Send and RemoteStream indexed Nodes with the node id of the recipient before it
+// looked for the node, so an id that AddNode never reached was read past the end of the vector.
+void test_send_to_node_that_was_never_added() {
+    TLoop<TDefaultPoller> loop;
+    TActorSystem sys(&loop.Poller(), 1);
+    // No AddNode: Nodes is empty
+    sys.Send(TActorId(1, 1, 1), TActorId(5, 1, 1), TWrappedString::MessageId, TBlob{});
+}
+
+void test_send_to_node_past_the_added_ones() {
+    TLoop<TDefaultPoller> loop;
+    TActorSystem sys(&loop.Poller(), 1);
+    auto node = std::make_unique<TRecordingNode>();
+    auto& recorded = *node;
+    sys.AddNode(2, std::move(node));
+
+    // Past the end of Nodes, which has the size of the largest id added plus one
+    sys.Send(TActorId(1, 1, 1), TActorId(5, 1, 1), TWrappedString::MessageId, TBlob{});
+    // Inside Nodes, but never added
+    sys.Send(TActorId(1, 1, 1), TActorId(0, 1, 1), TWrappedString::MessageId, TBlob{});
+    ASSERT_TRUE(recorded.Sent.empty());
+
+    sys.Send(TActorId(1, 1, 1), TActorId(2, 1, 1), TWrappedString::MessageId, TBlob{});
+    ASSERT_EQ(recorded.Sent.size(), 1);
+    ASSERT_EQ(recorded.Sent[0].NodeId(), 2);
+}
+
+void test_typed_send_to_node_that_was_never_added() {
+    TLoop<TDefaultPoller> loop;
+    std::vector<std::string> logged;
+    TActorSystem sys(&loop.Poller(), 1, [&](const std::string& message) {
+        logged.push_back(message);
+    });
+    // No AddNode: Nodes is empty
+    sys.Send<TWrappedString>(TActorId(1, 1, 1), TActorId(5, 1, 1), std::string("lost"));
+    ASSERT_EQ(logged.size(), 1);
+    ASSERT_TRUE(logged[0].find("Cannot send message to actor on different node") != std::string::npos);
+}
+
+void test_typed_send_to_node_past_the_added_ones() {
+    TLoop<TDefaultPoller> loop;
+    std::vector<std::string> logged;
+    TActorSystem sys(&loop.Poller(), 1, [&](const std::string& message) {
+        logged.push_back(message);
+    });
+    auto node = std::make_unique<TRecordingNode>();
+    auto& recorded = *node;
+    sys.AddNode(2, std::move(node));
+
+    // Past the end of Nodes, which has the size of the largest id added plus one
+    sys.Send<TWrappedString>(TActorId(1, 1, 1), TActorId(5, 1, 1), std::string("lost"));
+    // Inside Nodes, but never added
+    sys.Send<TWrappedString>(TActorId(1, 1, 1), TActorId(0, 1, 1), std::string("lost"));
+    ASSERT_EQ(logged.size(), 2);
+    ASSERT_EQ(recorded.Committed, 0);
+
+    sys.Send<TWrappedString>(TActorId(1, 1, 1), TActorId(2, 1, 1), std::string("kept"));
+    ASSERT_EQ(logged.size(), 2);
+    ASSERT_TRUE(recorded.Committed > 0);
+}
+
 // Payloads that ask for 16-byte alignment on the wire
 struct TAlignedPod {
     static constexpr TMessageId MessageId = 47;
@@ -3677,6 +3767,10 @@ int main(int argc, char** argv) {
     ADD_TEST(unit_test, test_node_destroyed_during_blocked_write);
     ADD_TEST(unit_test, test_inbound_envelope_after_yield);
     ADD_TEST(unit_test, test_far_message_across_yield);
+    ADD_TEST(unit_test, test_send_to_node_that_was_never_added);
+    ADD_TEST(unit_test, test_send_to_node_past_the_added_ones);
+    ADD_TEST(unit_test, test_typed_send_to_node_that_was_never_added);
+    ADD_TEST(unit_test, test_typed_send_to_node_past_the_added_ones);
     ADD_TEST(unit_test, test_intrusive_list_stale_tag);
     ADD_TEST(unit_test, test_payload_alignment_v2);
     ADD_TEST(unit_test, test_payload_alignment_v1_and_plain_reader);
