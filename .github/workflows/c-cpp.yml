@@ -56,17 +56,17 @@ jobs:
     - name: Checkout submodules
       run: git submodule update --init --recursive
     - name: Install MSYS2
-      uses: msys2/setup-msys2@v2.34.0
+      uses: msys2/setup-msys2@v2.35.0
       with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-              mingw-w64-x86_64-cmake
-              mingw-w64-x86_64-ninja
-              mingw-w64-x86_64-gtest
-              mingw-w64-x86_64-pkgconf
-              mingw-w64-x86_64-gcc
-              mingw-w64-x86_64-openssl
+              mingw-w64-ucrt-x86_64-cmake
+              mingw-w64-ucrt-x86_64-ninja
+              mingw-w64-ucrt-x86_64-gtest
+              mingw-w64-ucrt-x86_64-pkgconf
+              mingw-w64-ucrt-x86_64-gcc
+              mingw-w64-ucrt-x86_64-openssl
     - name: Verify Installation
       shell: msys2 {0}
       run: |
