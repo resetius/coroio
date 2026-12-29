@@ -1144,7 +1144,7 @@ void test_http_server_limits() {
         head + "5\r\nHello\r\n0\r\nX-Rows: 1\r\n\r\n",
     };
     std::vector<std::string> answers(requests.size());
-    auto task = [](TPollerBase& poller, TAddress& addr, const std::vector<std::string>& requests,
+    auto task = [](TDefaultPoller& poller, TAddress& addr, const std::vector<std::string>& requests,
                    std::vector<std::string>& answers) -> TFuture<void>
     {
         for (size_t i = 0; i < requests.size(); ++i) {
