@@ -1140,8 +1140,8 @@ void test_http_server_limits() {
         fill("GET / HTTP/1.1\r\nX-Long: "),
         head + fill(""),
         head + "0\r\n" + fill("X-Long: "),
-        // Within the limit
-        head + "5\r\nHello\r\n0\r\nX-Rows: 1\r\n\r\n",
+        // Within the limit; the server ends the connection, so no handler is left waiting
+        "POST / HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n0\r\nX-Rows: 1\r\n\r\n",
     };
     std::vector<std::string> answers(requests.size());
     auto task = [](TDefaultPoller& poller, TAddress& addr, const std::vector<std::string>& requests,
