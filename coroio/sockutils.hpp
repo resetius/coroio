@@ -42,6 +42,11 @@ struct TLine {
     }
 };
 
+/// Thrown by `TByteReader::ReadUntil` when the delimiter does not end within `maxSize` bytes.
+struct TDelimiterNotFound : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 /**
  * @class TByteReader
  * @brief A utility for reading data from a socket-like object, either a fixed number of bytes
@@ -163,8 +168,8 @@ struct TByteReader {
      * @return A TFuture<std::string> that completes once the delimiter is found,
      *         returning everything up to and including that delimiter.
      *
-     * @throws std::runtime_error If the connection is closed before the delimiter is found,
-     *         or if the delimiter does not end within the first @p maxSize bytes.
+     * @throws std::runtime_error If the connection is closed before the delimiter is found.
+     * @throws TDelimiterNotFound If the delimiter does not end within the first @p maxSize bytes.
      */
     TFuture<std::string> ReadUntil(const std::string& delimiter, size_t maxSize = std::numeric_limits<size_t>::max())
     {
@@ -180,7 +185,7 @@ struct TByteReader {
             // Without a match, a result still to come is longer than the buffer
             size_t size = pos != Buffer.end() ? std::distance(Buffer.begin(), pos) + delimiter.size() : Buffer.size() + 1;
             if (size > maxSize) {
-                throw std::runtime_error("No delimiter within " + std::to_string(maxSize) + " bytes");
+                throw TDelimiterNotFound("No delimiter within " + std::to_string(maxSize) + " bytes");
             }
             if (pos != Buffer.end()) {
                 std::string result(Buffer.begin(), Buffer.begin() + size);

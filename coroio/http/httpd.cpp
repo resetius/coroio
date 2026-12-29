@@ -15,7 +15,7 @@ const std::unordered_map<int, std::string_view> kHttpReasons = {
     {400, "Bad Request"}, {401, "Unauthorized"}, {403, "Forbidden"},
     {404, "Not Found"}, {405, "Method Not Allowed"}, {408, "Request Timeout"},
     {409, "Conflict"}, {413, "Payload Too Large"}, {422, "Unprocessable Entity"},
-    {429, "Too Many Requests"},
+    {429, "Too Many Requests"}, {431, "Request Header Fields Too Large"},
     {500, "Internal Server Error"}, {501, "Not Implemented"},
     {502, "Bad Gateway"}, {503, "Service Unavailable"},
 };
