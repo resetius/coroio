@@ -459,6 +459,11 @@ struct IRouter {
  * Takes ownership of a bound, listening socket. Call `Start()` to launch the
  * accept loop as a detached `TVoidTask`.
  *
+ * A request header block longer than `MaxHeaderBlockSize` is answered with 431 and
+ * the connection is closed. A longer chunk-size line, trailer line or trailer block
+ * of a request body makes `ReadBodySome()` throw, so a handler that lets it pass
+ * ends the connection.
+ *
  * @tparam TSocket A bound+listening socket type (e.g. `TDefaultPoller::TSocket`).
  *
  * @code
@@ -521,7 +526,7 @@ private:
         };
 
         auto chunkHeaderReader = [&]() -> TFuture<std::string> {
-            co_return co_await byteReader.ReadUntil("\r\n");
+            co_return co_await byteReader.ReadUntil("\r\n", MaxHeaderBlockSize);
         };
 
         auto bodyWriter = [&](const void* data, size_t size) -> TFuture<ssize_t> {
@@ -536,8 +541,20 @@ private:
 
         try {
             while (true) {
-                auto header = co_await byteReader.ReadUntil("\r\n\r\n");
-                TRequest request(std::move(header), bodyReader, chunkHeaderReader, hangUpWaiter);
+                // co_await is not allowed in a handler, so the failure is handled below
+                std::optional<std::string> header;
+                try {
+                    header = co_await byteReader.ReadUntil("\r\n\r\n", MaxHeaderBlockSize);
+                } catch (const TDelimiterNotFound&) {
+                }
+                if (!header) {
+                    TResponse tooLarge(bodyWriter);
+                    tooLarge.SetStatus(431);
+                    tooLarge.SetHeader("Connection", "close");
+                    co_await tooLarge.WriteBodyFull("");
+                    break;
+                }
+                TRequest request(std::move(*header), bodyReader, chunkHeaderReader, hangUpWaiter);
                 TResponse response(bodyWriter);
                 co_await Router.HandleRequest(request, response);
                 Log(request, response, clientString);

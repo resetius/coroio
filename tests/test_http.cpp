@@ -1103,6 +1103,78 @@ void test_http_server_chunked_keep_alive() {
     ASSERT_STREQ(second.c_str(), unended.c_str());
 }
 
+// A request header block, chunk-size line or trailer line over MaxHeaderBlockSize is not buffered whole:
+// the header block is answered with 431, the others close the connection.
+void test_http_server_limits() {
+    using TSocket = TDefaultPoller::TSocket;
+
+    struct TRouter : IRouter {
+        TFuture<void> HandleRequest(TRequest& request, TResponse& response) override {
+            co_await response.WriteBodyFull(co_await request.ReadBodyFull());
+        }
+    } router;
+
+    TLoop<TDefaultPoller> loop;
+    auto& poller = loop.Poller();
+
+    TAddress serverAddr{"127.0.0.1", GetFreePort()};
+    TSocket listener(poller, serverAddr.Domain());
+    listener.Bind(serverAddr);
+    listener.Listen();
+
+    TWebServer<TSocket> server(std::move(listener), router);
+    {
+        // The detached accept loop never finishes, its frame is intentionally left suspended
+#if defined(__SANITIZE_ADDRESS__) && defined(__linux__)
+        __lsan::ScopedDisabler lsanDisabler;
+#endif
+        server.Start();
+    }
+
+    const std::string head = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
+    // `prefix` and the filler make exactly the limit, with no delimiter
+    auto fill = [](const std::string& prefix) {
+        return prefix + std::string(MaxHeaderBlockSize - prefix.size(), 'x');
+    };
+    const std::vector<std::string> requests = {
+        fill("GET / HTTP/1.1\r\nX-Long: "),
+        head + fill(""),
+        head + "0\r\n" + fill("X-Long: "),
+        // Within the limit
+        head + "5\r\nHello\r\n0\r\nX-Rows: 1\r\n\r\n",
+    };
+    std::vector<std::string> answers(requests.size());
+    auto task = [](TPollerBase& poller, TAddress& addr, const std::vector<std::string>& requests,
+                   std::vector<std::string>& answers) -> TFuture<void>
+    {
+        for (size_t i = 0; i < requests.size(); ++i) {
+            TSocket client(poller, addr.Domain());
+            co_await client.Connect(addr);
+            TByteWriter writer(client);
+            co_await writer.Write(requests[i].data(), requests[i].size());
+            char buf[1024];
+            // Until the server closes the connection or, within the limit, answers
+            while (i + 1 < requests.size() || answers[i].find("Hello") == std::string::npos) {
+                auto n = co_await client.ReadSome(buf, sizeof(buf));
+                if (n <= 0) {
+                    break;
+                }
+                answers[i].append(buf, n);
+            }
+        }
+    }(poller, serverAddr, requests, answers);
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!task.done() && std::chrono::steady_clock::now() < deadline) {
+        loop.Step();
+    }
+    ASSERT_TRUE(task.done());
+    EXPECT_TRUE(answers[0].starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n")) << answers[0];
+    EXPECT_EQ(answers[1], "");
+    EXPECT_EQ(answers[2], "");
+    EXPECT_TRUE(answers[3].starts_with("HTTP/1.1 200 OK\r\n")) << answers[3];
+}
+
 // A handler that waits for its client to hang up, as one that stops work nobody
 // waits for. Pollers without remote hang-up reports throw instead.
 template<typename TPoller>
@@ -1909,6 +1981,7 @@ int main(int argc, char** argv) {
     ADD_TEST(unit_test, test_http_request_trailers);
     ADD_TEST(unit_test, test_http_request_size_parsing);
     ADD_TEST(unit_test, test_http_server_chunked_keep_alive);
+    ADD_TEST(unit_test, test_http_server_limits);
     ADD_TEST(unit_test, test_http_client_request);
     ADD_TEST(unit_test, test_http_client_response);
     ADD_TEST(unit_test, test_http_client_split_reads);
