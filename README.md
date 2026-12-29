@@ -219,8 +219,8 @@ TAddress addr = co_await THostPort("example.com", 80).Resolve(resolver);
 ```
 TWebServer<TSocket>          accept loop + per-connection handler
 IRouter                      implement HandleRequest(TRequest&, TResponse&)
-TRequest                     method, URI, headers, body (Content-Length or chunked), WaitHangUp
-TResponse                    SetStatus, SetHeader, SendHeaders, WriteBodyFull / WriteBodyChunk + WriteLastChunk (trailers)
+TRequest                     method, URI, headers, body (Content-Length or chunked, trailers), WaitHangUp; built to send by a client
+TResponse                    SetStatus, SetHeader, SendHeaders, WriteBodyFull / WriteBodyChunk + WriteLastChunk (trailers); received by a client
 TUri                         path, query parameters, fragment
 ```
 
@@ -252,6 +252,7 @@ Reading the request body:
 std::string body = co_await req.ReadBodyFull();        // slurp entire body
 ssize_t n = co_await req.ReadBodySome(buf, size);      // streaming
 ```
+- A zero-size read returns 0 without reading; the end of the body is a 0 from a non-zero read, or `BodyConsumed()`.
 
 Stopping work for a client that has gone:
 ```cpp
@@ -260,6 +261,33 @@ co_await req.WaitHangUp();                             // the client closed the 
 - It completes when the client closes the connection or shuts down its writing side, so a client that sends its request and then calls `shutdown(SHUT_WR)` counts as gone.
 - At most one `WaitHangUp()` per request may wait at a time.
 - epoll, kqueue and poll on Linux report hang-ups; on the others (select, uring, IOCP) the future throws `operation_not_supported` when awaited.
+
+---
+
+### HTTP client (`<coroio/http/httpd.hpp>`)
+
+`THttpClient<TSocket>` mirrors the server: it writes a `TRequest` over a socket that the caller has connected and reads a `TResponse`, with the same header and body code. `Do()` completes once the status line and headers are read; the body is then read as it arrives, so it may be endless.
+
+```cpp
+TSocket socket(poller, addr.Domain());
+co_await socket.Connect(addr);
+THttpClient<TSocket> client(std::move(socket));
+TResponse response = co_await client.Do(TRequest("POST", "/api/run", {{"Host", "localhost"}}, "SELECT 1"));
+int status = response.StatusCode();                    // response.Headers() too
+char buf[4096];
+while (ssize_t n = co_await response.ReadBodySome(buf, sizeof(buf))) {  // 0 at the end of the body
+    consume(buf, n);
+}
+const TResponseHeaders& trailers = response.Trailers(); // of a chunked body
+```
+- A zero-size read returns 0 without reading; the end of the body is a 0 from a non-zero read, or `BodyConsumed()`.
+- A Content-Length or chunked body cut by a closed connection throws; it never looks like the end of the body.
+- `TRequest` adds `Content-Length` to a body the headers do not frame, and `Content-Length: 0` to an empty POST, PUT or PATCH.
+- A response reads its body through the client, until the next `Do()` and while the client lives; later reads throw `std::logic_error`. `Do()` copies its request, which may be destroyed as soon as `Do()` returns its future.
+- Header and trailer blocks over `MaxHeaderBlockSize` (1 MiB) throw.
+- Timeouts: `Any()` of the call and a `Sleep()`. The call that loses is destroyed, and the connection is unusable afterwards.
+- The next `Do()` on the connection may follow once `IsReusable()`: the body was read to its end, and neither side sent `Connection: close`.
+- TLS composes by the socket type: `THttpClient<TSslSocket<TSocket>>`.
 
 ---
 

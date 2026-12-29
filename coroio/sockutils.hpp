@@ -3,6 +3,8 @@
 #include <assert.h>
 #include <span>
 #include <algorithm>
+#include <limits>
+#include <stdexcept>
 #include "corochain.hpp"
 
 #ifdef min
@@ -123,31 +125,22 @@ struct TByteReader {
         co_return;
     }
 
+    /**
+     * @brief Reads up to @p size bytes into @p data.
+     *
+     * Returns bytes left in the internal buffer by an earlier read, if any. Otherwise
+     * reads from the socket straight into @p data, without copying.
+     *
+     * @return The byte count, 0 if the socket is closed, or a negative retry hint of the socket.
+     */
     TFuture<ssize_t> ReadSome(void* data, size_t size) {
-        char tempBuffer[1024];
-        // read by chunks, copy to user up-to size bytes
-
         if (!Buffer.empty()) {
             size_t toCopy = std::min(size, Buffer.size());
             std::copy(Buffer.begin(), Buffer.begin() + toCopy, static_cast<char*>(data));
             Buffer.erase(Buffer.begin(), Buffer.begin() + toCopy);
             co_return toCopy;
         }
-
-        auto readSize = co_await Socket.ReadSome(tempBuffer, sizeof(tempBuffer));
-        if (readSize == 0) {
-            co_return 0;
-        }
-        if (readSize < 0) {
-            co_return -1; // retry
-        }
-
-        size_t toCopy = std::min(static_cast<size_t>(readSize), size);
-        std::copy(tempBuffer, tempBuffer + toCopy, static_cast<char*>(data));
-        if (static_cast<size_t>(readSize) > toCopy) {
-            Buffer.insert(Buffer.end(), tempBuffer + toCopy, tempBuffer + readSize);
-        }
-        co_return toCopy;
+        co_return co_await Socket.ReadSome(data, size);
     }
 
     /**
@@ -166,12 +159,14 @@ struct TByteReader {
      * - An empty delimiter returns an empty string without reading or consuming anything.
      *
      * @param delimiter The string to look for in the incoming data.
+     * @param maxSize   The longest result, delimiter included.
      * @return A TFuture<std::string> that completes once the delimiter is found,
      *         returning everything up to and including that delimiter.
      *
-     * @throws std::runtime_error If the connection is closed before the delimiter is found.
+     * @throws std::runtime_error If the connection is closed before the delimiter is found,
+     *         or if the delimiter does not end within the first @p maxSize bytes.
      */
-    TFuture<std::string> ReadUntil(const std::string& delimiter)
+    TFuture<std::string> ReadUntil(const std::string& delimiter, size_t maxSize = std::numeric_limits<size_t>::max())
     {
         if (delimiter.empty()) {
             co_return std::string();
@@ -182,8 +177,12 @@ struct TByteReader {
 
         while (true) {
             auto pos = std::search(Buffer.begin() + scanned, Buffer.end(), delimiter.begin(), delimiter.end());
+            // Without a match, a result still to come is longer than the buffer
+            size_t size = pos != Buffer.end() ? std::distance(Buffer.begin(), pos) + delimiter.size() : Buffer.size() + 1;
+            if (size > maxSize) {
+                throw std::runtime_error("No delimiter within " + std::to_string(maxSize) + " bytes");
+            }
             if (pos != Buffer.end()) {
-                size_t size = std::distance(Buffer.begin(), pos) + delimiter.size();
                 std::string result(Buffer.begin(), Buffer.begin() + size);
                 Buffer.erase(Buffer.begin(), Buffer.begin() + size);
                 co_return result;

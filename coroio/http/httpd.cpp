@@ -59,6 +59,13 @@ void AppendFields(std::string& out, const TResponseHeaders& fields) {
     }
 }
 
+// A body the caller did not frame gets Content-Length; an empty one only where content
+// is expected, so it is not mistaken for a missing body (RFC 9110, section 8.6).
+bool AddsContentLength(const TResponseHeaders& fields, size_t bodySize, bool contentExpected) {
+    return (bodySize > 0 || contentExpected)
+        && !fields.contains("Content-Length") && !fields.contains("Transfer-Encoding");
+}
+
 // Parses the whole field as a number; trailing SP/HTAB (OWS) is allowed.
 size_t ParseSize(std::string_view text, int base, const char* what) {
     size_t end = text.find_last_not_of(" \t");
@@ -71,7 +78,151 @@ size_t ParseSize(std::string_view text, int base, const char* what) {
     return value;
 }
 
+// Header or trailer field lines, each ending with CRLF, up to an empty line; for duplicates
+// the last value wins. THeaders views `lines`, TResponseHeaders copies them.
+template<typename TFields>
+void ParseFields(std::string_view lines, TFields& fields) {
+    size_t pos = 0;
+    while (pos < lines.size()) {
+        size_t lineEnd = lines.find("\r\n", pos);
+        if (lineEnd == std::string_view::npos || lineEnd == pos) {
+            break;
+        }
+        std::string_view line = lines.substr(pos, lineEnd - pos);
+        size_t colonPos = line.find(':');
+        if (colonPos != std::string_view::npos) {
+            std::string_view name = line.substr(0, colonPos);
+            std::string_view value = line.substr(colonPos + 1);
+            // Trim leading spaces from value
+            while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+                value.remove_prefix(1);
+            }
+            fields.insert_or_assign(typename TFields::key_type(name), typename TFields::mapped_type(value));
+        }
+        pos = lineEnd + 2;
+    }
+}
+
+// THeaders or TResponseHeaders
+template<typename TFields>
+bool FieldIs(const TFields& fields, std::string_view name, std::string_view value) {
+    auto it = fields.find(name);
+    return it != fields.end() && it->second == value;
+}
+
+// The readers of a TRequest in the form NDetail::TBodyReader takes.
+struct TRequestSource {
+    std::function<TFuture<ssize_t>(char*, size_t)>& BodyReader;
+    std::function<TFuture<std::string>()>& LineReader;
+
+    TFuture<ssize_t> ReadSome(char* buffer, size_t size) {
+        return BodyReader(buffer, size);
+    }
+
+    TFuture<std::string> ReadLine() {
+        return LineReader();
+    }
+};
+
 } // namespace
+
+namespace NDetail {
+
+template<typename TFields>
+void TBodyReader::Start(const TFields& headers, bool untilClose) {
+    Mode_ = untilClose ? EMode::UntilClose : EMode::Length;
+    Left_ = 0;
+    TrailerSize_ = 0;
+    Trailers_.clear();
+    auto contentLength = headers.find("Content-Length");
+    if (contentLength != headers.end()) {
+        Mode_ = EMode::Length;
+        Left_ = ParseSize(contentLength->second, 10, "Content-Length");
+    }
+    if (FieldIs(headers, "Transfer-Encoding", "chunked")) {
+        Mode_ = EMode::Chunked;
+        Left_ = 0;
+    }
+    Consumed_ = Mode_ == EMode::Length && Left_ == 0;
+}
+
+template void TBodyReader::Start(const THeaders&, bool);
+template void TBodyReader::Start(const TResponseHeaders&, bool);
+
+void TBodyReader::StartChunk(std::string_view line) {
+    // The line includes its CRLF
+    if (!line.ends_with("\r\n")) {
+        throw std::runtime_error("Invalid chunked encoding");
+    }
+    line.remove_suffix(2);
+    Left_ = ParseSize(line.substr(0, line.find(';')), 16, "chunk size");
+}
+
+bool TBodyReader::AddTrailer(std::string_view line) {
+    if (!line.ends_with("\r\n")) {
+        throw std::runtime_error("Invalid chunked encoding");
+    }
+    if (line.size() == 2) {
+        Consumed_ = true;
+        return false;
+    }
+    TrailerSize_ += line.size();
+    if (TrailerSize_ > MaxHeaderBlockSize) {
+        throw std::runtime_error("Trailers exceed " + std::to_string(MaxHeaderBlockSize) + " bytes");
+    }
+    ParseFields(line, Trailers_);
+    return true;
+}
+
+void TBodyReader::ThrowCut() {
+    throw std::runtime_error("Connection closed before the end of the body");
+}
+
+std::string_view THttpClientBase::StartRequest(const TRequest& request) {
+    // Its body is still on the connection it came from, so only its head would go out
+    if (request.BodyReader_) {
+        throw std::logic_error("THttpClient: a received request cannot be sent");
+    }
+    if (!IsReusable()) {
+        throw std::logic_error("THttpClient: the connection cannot take a request");
+    }
+    HeadRequest_ = request.Method() == "HEAD";
+    KeepAlive_ = !request.RequireConnectionClose();
+    Ready_ = false;
+    Exchange_.reset();
+    Request_ = request.Header_;
+    return Request_;
+}
+
+std::optional<TResponse> THttpClientBase::TakeHead(std::string_view head) {
+    TResponse response(head, HeadRequest_);
+    // 101 is final: it switches the connection to another protocol
+    if (response.StatusCode() < 200 && response.StatusCode() != 101) {
+        return std::nullopt;
+    }
+    KeepAlive_ = KeepAlive_ && !response.IsClosed();
+    BodyDone_ = response.BodyConsumed();
+    // Sent, so its memory goes; after an abandoned write it stays with the client
+    std::string().swap(Request_);
+    Exchange_ = std::make_shared<THttpClientBase*>(this);
+    response.Client_ = Exchange_;
+    Ready_ = true;
+    return response;
+}
+
+void THttpClientBase::StartBodyRead() {
+    if (!Ready_) {
+        throw std::logic_error("THttpClient: the connection is busy, or failed");
+    }
+    Ready_ = false;
+}
+
+void THttpClientBase::FinishBodyRead(const TBodyReader& body) {
+    BodyDone_ = body.Consumed();
+    Ready_ = true;
+}
+
+} // namespace NDetail
 
 TUri::TUri(const std::string& uriStr) {
     Parse(uriStr);
@@ -142,6 +293,30 @@ TRequest::TRequest(std::string&& header,
     ParseHeaders();
 }
 
+TRequest::TRequest(std::string_view method, std::string_view target,
+    const TResponseHeaders& headers, std::string_view body)
+{
+    // RFC 9112, section 3: the method is a token, SP and control characters would split the request line
+    if (method.empty() || !std::all_of(method.begin(), method.end(), IsTokenChar)) {
+        throw std::invalid_argument("invalid HTTP method: '" + std::string(method) + "'");
+    }
+    if (target.empty() || std::any_of(target.begin(), target.end(), [](char c) {
+        return static_cast<unsigned char>(c) <= ' ' || c == '\x7f';
+    })) {
+        throw std::invalid_argument("invalid HTTP request target: '" + std::string(target) + "'");
+    }
+    Header_ = std::string(method) + " " + std::string(target) + " HTTP/1.1\r\n";
+    AppendFields(Header_, headers);
+    if (AddsContentLength(headers, body.size(), method == "POST" || method == "PUT" || method == "PATCH")) {
+        Header_ += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    }
+    Header_ += "\r\n";
+    // One write sends both; the fields end at the empty line
+    Header_.append(body);
+    ParseRequestLine();
+    ParseHeaders();
+}
+
 void TRequest::ParseRequestLine() {
     size_t lineEnd = Header_.find("\r\n");
     if (lineEnd == std::string::npos) {
@@ -171,43 +346,17 @@ void TRequest::ParseRequestLine() {
 }
 
 void TRequest::ParseHeaders() {
-    size_t pos = HeaderStartPos_;
-    while (pos < Header_.size()) {
-        size_t lineEnd = std::string_view(Header_.data() + pos,
-            Header_.size() - pos).find("\r\n");
-        if (lineEnd == std::string::npos) {
-            break;
-        }
-        std::string_view headerLine(Header_.data() + pos, lineEnd);
-        size_t colonPos = headerLine.find(':');
-        if (colonPos != std::string::npos) {
-            std::string_view name = headerLine.substr(0, colonPos);
-            std::string_view value = headerLine.substr(colonPos + 1);
-            // Trim leading spaces from value
-            while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
-                value.remove_prefix(1);
-            }
-            Headers_[name] = value;
-        }
-        pos += lineEnd + 2;
-    }
-
-    auto maybeContentLength = Headers_.find("Content-Length");;
-    if (maybeContentLength != Headers_.end()) {
-        ContentLength_ = ParseSize(maybeContentLength->second, 10, "Content-Length");
-        HasBody_ = ContentLength_ > 0;
-    }
-
-    auto maybeChunked = Headers_.find("Transfer-Encoding");;
-    if (maybeChunked != Headers_.end()) {
-        if (maybeChunked->second == "chunked") {
-            Chunked_ = true;
-        }
-    }
+    ParseFields(std::string_view(Header_).substr(HeaderStartPos_), Headers_);
+    Body_.Start(Headers_, false);
+    HasBody_ = !Body_.Consumed();
 }
 
 const THeaders& TRequest::Headers() const {
     return Headers_;
+}
+
+const TResponseHeaders& TRequest::Trailers() const {
+    return Body_.Trailers();
 }
 
 TFuture<void> TRequest::WaitHangUp() {
@@ -219,16 +368,7 @@ TFuture<void> TRequest::WaitHangUp() {
 }
 
 bool TRequest::RequireConnectionClose() const {
-    auto connectionHeader = Headers_.find("Connection");
-    if (connectionHeader != Headers_.end()) {
-        if (connectionHeader->second == "close") {
-            return true;
-        }
-    }
-    if (Version_ == "HTTP/1.0") {
-        return true;
-    }
-    return false;
+    return FieldIs(Headers_, "Connection", "close") || Version_ == "HTTP/1.0";
 }
 
 std::string_view TRequest::Method() const {
@@ -244,121 +384,65 @@ bool TRequest::HasBody() const {
 }
 
 bool TRequest::BodyConsumed() const {
-    return BodyConsumed_;
+    return Body_.Consumed();
 }
 
 TFuture<std::string> TRequest::ReadBodyFull() {
     std::string body;
-    if (!Chunked_) {
-        body.reserve(ContentLength_);
-        while (ContentLength_ > 0) {
-            char buffer[4096];
-            ssize_t bytesRead = co_await ReadBodySomeContentLength(buffer, std::min(sizeof(buffer), ContentLength_));
-            if (bytesRead <= 0) {
-                throw std::runtime_error("Error reading request body");
-            }
-            body.append(buffer, bytesRead);
+    body.reserve(Body_.ContentLengthLeft());
+    while (true) {
+        char buffer[4096];
+        ssize_t bytesRead = co_await ReadBodySome(buffer, sizeof(buffer));
+        if (bytesRead < 0) {
+            throw std::runtime_error("Error reading request body");
         }
-    } else {
-        while (!BodyConsumed_) {
-            char buffer[4096];
-            ssize_t bytesRead = co_await ReadBodySomeChunked(buffer, sizeof(buffer));
-            if (bytesRead < 0) {
-                throw std::runtime_error("Error reading request body");
-            }
-            if (bytesRead == 0) {
-                break;
-            }
-            body.append(buffer, bytesRead);
+        if (bytesRead == 0) {
+            co_return body;
         }
+        body.append(buffer, bytesRead);
     }
-    co_return body;
 }
 
 TFuture<ssize_t> TRequest::ReadBodySome(char* buffer, size_t size) {
-    if (BodyConsumed_) {
-        co_return 0;
+    if (!BodyReader_) {
+        throw std::logic_error("TRequest: a request built to send has no body to read");
     }
-    if (size == 0) {
-        // A 0-byte read cannot be told from a closed connection
-        co_return 0;
+    TRequestSource source{BodyReader_, ChunkHeaderReader_};
+    co_return co_await Body_.ReadSome(source, buffer, size);
+}
+
+TResponse::TResponse(std::string_view head, bool headRequest) {
+    // RFC 9112, section 4: HTTP/1.x SP 3DIGIT [SP reason-phrase]
+    std::string_view statusLine = head.substr(0, head.find("\r\n"));
+    unsigned status = 0;
+    bool valid = statusLine.size() >= 12 && statusLine.starts_with("HTTP/1.")
+        && statusLine[7] >= '0' && statusLine[7] <= '9' && statusLine[8] == ' '
+        && (statusLine.size() == 12 || statusLine[12] == ' ');
+    if (valid) {
+        auto [ptr, ec] = std::from_chars(statusLine.data() + 9, statusLine.data() + 12, status);
+        valid = ec == std::errc() && ptr == statusLine.data() + 12 && status >= 100;
     }
-    if (!Chunked_) {
-        co_return co_await ReadBodySomeContentLength(buffer, size);
+    if (!valid) {
+        throw std::runtime_error("Invalid HTTP status line: '" + std::string(statusLine) + "'");
+    }
+    StatusCode_ = status;
+    ParseFields(head.substr(statusLine.size() + 2), Headers_);
+    // RFC 9112, section 6.3: these responses have no body, whatever their headers say
+    if (headRequest || status < 200 || status == 204 || status == 304) {
+        Body_.Start(TResponseHeaders{}, false);
     } else {
-        co_return co_await ReadBodySomeChunked(buffer, size);
+        Body_.Start(Headers_, true);
     }
+    IsClosed_ = statusLine[7] == '0' || status == 101 || FieldIs(Headers_, "Connection", "close")
+        || Body_.UntilClose();
 }
 
-TFuture<ssize_t> TRequest::ReadBodySomeContentLength(char* buffer, size_t size) {
-    // read up to Content-Length
-    if (ContentLength_ == 0) {
-        BodyConsumed_ = true;
-        co_return 0;
+TFuture<ssize_t> TResponse::ReadBodySome(char* buffer, size_t size) {
+    auto client = Client_.lock();
+    if (!client) {
+        throw std::logic_error("TResponse: no body to read: not received, or its client is gone or sent again");
     }
-    ssize_t bytesRead = co_await BodyReader_(buffer, std::min(size, ContentLength_));
-    if (bytesRead == 0) {
-        throw std::runtime_error("Connection closed before the end of the request body");
-    }
-    if (bytesRead > 0) {
-        ContentLength_ -= bytesRead;
-    }
-    if (ContentLength_ == 0) {
-        BodyConsumed_ = true;
-    }
-    co_return bytesRead;
-}
-
-TFuture<ssize_t> TRequest::ReadBodySomeChunked(char* buffer, size_t size) {
-    // Read size\r\n
-    // Read data\r\n
-
-    auto readCrLf = [&]() -> TFuture<void> {
-        char crlf[2];
-        size_t got = 0;
-        // ReadSome may deliver the two bytes separately
-        while (got < 2) {
-            auto size = co_await BodyReader_(crlf + got, 2 - got);
-            if (size == 0) {
-                throw std::runtime_error("Connection closed before the end of the request body");
-            }
-            if (size > 0) {
-                got += size;
-            }
-        }
-        if (crlf[0] != '\r' || crlf[1] != '\n') {
-            throw std::runtime_error("Invalid chunked encoding");
-        }
-        co_return;
-    };
-
-    if (CurrentChunkSize_ == 0) {
-        auto line = co_await ChunkHeaderReader_();
-        // The line includes its CRLF
-        if (!line.ends_with("\r\n")) {
-            throw std::runtime_error("Invalid chunked encoding");
-        }
-        line.resize(line.size() - 2);
-        CurrentChunkSize_ = ParseSize(std::string_view(line).substr(0, line.find(';')), 16, "chunk size");
-        if (CurrentChunkSize_ == 0) {
-            BodyConsumed_ = true;
-            co_await readCrLf();
-            co_return 0;
-        }
-    }
-
-    size_t toRead = std::min(size, CurrentChunkSize_);
-    ssize_t bytesRead = co_await BodyReader_(buffer, toRead);
-    if (bytesRead == 0) {
-        throw std::runtime_error("Connection closed before the end of the request body");
-    }
-    if (bytesRead > 0) {
-        CurrentChunkSize_ -= bytesRead;
-        if (CurrentChunkSize_ == 0) {
-            co_await readCrLf();
-        }
-    }
-    co_return bytesRead;
+    co_return co_await (*client)->ReadBody(Body_, buffer, size);
 }
 
 void TResponse::SetStatus(int statusCode) {
@@ -370,6 +454,9 @@ void TResponse::SetHeader(const std::string& name, const std::string& value) {
 }
 
 TFuture<void> TResponse::CompleteWrite(const char* data, size_t size) {
+    if (!Writer_) {
+        throw std::logic_error("TResponse: a received response cannot be written");
+    }
     const char* p = data;
     size_t remaining = size;
     while (remaining != 0) {
@@ -398,18 +485,8 @@ TFuture<void> TResponse::SendHeaders() {
 
     co_await CompleteWrite(headerStr.data(), headerStr.size());
 
-    auto maybeChunked = Headers_.find("Transfer-Encoding");
-    if (maybeChunked != Headers_.end()) {
-        if (maybeChunked->second == "chunked") {
-            Chunked_ = true;
-        }
-    }
-    auto maybeIsClosed = Headers_.find("Connection");
-    if (maybeIsClosed != Headers_.end()) {
-        if (maybeIsClosed->second == "close") {
-            IsClosed_ = true;
-        }
-    }
+    Chunked_ = FieldIs(Headers_, "Transfer-Encoding", "chunked");
+    IsClosed_ = FieldIs(Headers_, "Connection", "close");
     co_return;
 }
 
@@ -458,7 +535,8 @@ TFuture<void> TResponse::WriteLastChunk(const TResponseHeaders& trailers) {
 
 TFuture<void> TResponse::WriteBodyFull(const std::string& data) {
     if (!HeadersSent_) {
-        if (Headers_.find("Content-Length") == Headers_.end() && Headers_.find("Transfer-Encoding") == Headers_.end()) {
+        // An empty response needs "Content-Length: 0" too, else its body lasts until close
+        if (AddsContentLength(Headers_, data.size(), true)) {
             Headers_["Content-Length"] = std::to_string(data.size());
         }
         co_await SendHeaders();
