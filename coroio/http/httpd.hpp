@@ -460,7 +460,8 @@ struct IRouter {
  * accept loop as a detached `TVoidTask`.
  *
  * A request header block longer than `MaxHeaderBlockSize` is answered with 431 and
- * the connection is closed. A longer chunk-size line, trailer line or trailer block
+ * the connection is closed; the 431 is best effort, a peer that keeps sending may
+ * see a reset instead. A longer chunk-size line, trailer line or trailer block
  * of a request body makes `ReadBodySome()` throw, so a handler that lets it pass
  * ends the connection.
  *

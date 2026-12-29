@@ -1138,6 +1138,8 @@ void test_http_server_limits() {
     };
     const std::vector<std::string> requests = {
         fill("GET / HTTP/1.1\r\nX-Long: "),
+        // Well past the limit, still sent while the server answers; it may only finish the connection
+        fill("GET / HTTP/1.1\r\nX-Long: ") + std::string(2 * MaxHeaderBlockSize, 'x'),
         head + fill(""),
         head + "0\r\n" + fill("X-Long: "),
         // Within the limit; the server ends the connection, so no handler is left waiting
@@ -1151,15 +1153,19 @@ void test_http_server_limits() {
             TSocket client(poller, addr.Domain());
             co_await client.Connect(addr);
             TByteWriter writer(client);
-            co_await writer.Write(requests[i].data(), requests[i].size());
-            char buf[1024];
-            // Until the server closes the connection or, within the limit, answers
-            while (i + 1 < requests.size() || answers[i].find("Hello") == std::string::npos) {
-                auto n = co_await client.ReadSome(buf, sizeof(buf));
-                if (n <= 0) {
-                    break;
+            // A server that has closed the connection may make the socket throw
+            try {
+                co_await writer.Write(requests[i].data(), requests[i].size());
+                char buf[1024];
+                // Until the server closes the connection or, within the limit, answers
+                while (i + 1 < requests.size() || answers[i].find("Hello") == std::string::npos) {
+                    auto n = co_await client.ReadSome(buf, sizeof(buf));
+                    if (n <= 0) {
+                        break;
+                    }
+                    answers[i].append(buf, n);
                 }
-                answers[i].append(buf, n);
+            } catch (const std::exception&) {
             }
         }
     }(poller, serverAddr, requests, answers);
@@ -1170,9 +1176,10 @@ void test_http_server_limits() {
     }
     ASSERT_TRUE(task.done());
     EXPECT_TRUE(answers[0].starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n")) << answers[0];
-    EXPECT_EQ(answers[1], "");
+    EXPECT_NE(answers[0].find("Connection: close\r\n"), std::string::npos) << answers[0];
     EXPECT_EQ(answers[2], "");
-    EXPECT_TRUE(answers[3].starts_with("HTTP/1.1 200 OK\r\n")) << answers[3];
+    EXPECT_EQ(answers[3], "");
+    EXPECT_TRUE(answers[4].starts_with("HTTP/1.1 200 OK\r\n")) << answers[4];
 }
 
 // A handler that waits for its client to hang up, as one that stops work nobody
