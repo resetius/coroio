@@ -357,40 +357,16 @@ private:
         HandshakeDone = true;
 
         // A waiter may destroy the socket and this frame with it, so resume them
-        // from a suspended frame that never resumes; ~TSslSocket destroys it.
-        struct TResumeWaiters {
-            ~TResumeWaiters() {
-                if (Alive) {
-                    *Alive = false;
-                }
+        // from a suspended frame; ~TSslSocket destroys it.
+        co_await TSuspendedCall{[this](const bool& alive) {
+            while (alive && !Waiters.empty()) {
+                auto* w = Waiters.front();
+                Waiters.erase(Waiters.begin());
+                w->Registered = false;
+                w->Error = HandshakeError;
+                w->Handle.resume();
             }
-
-            bool await_ready() {
-                return false;
-            }
-
-            void await_suspend(std::coroutine_handle<>) {
-                // ~TResumeWaiters clears alive once a waiter destroys the socket.
-                bool alive = true;
-                Alive = &alive;
-                while (alive && !Socket->Waiters.empty()) {
-                    auto* w = Socket->Waiters.front();
-                    Socket->Waiters.erase(Socket->Waiters.begin());
-                    w->Registered = false;
-                    w->Error = Socket->HandshakeError;
-                    w->Handle.resume();
-                }
-                if (alive) {
-                    Alive = nullptr;
-                }
-            }
-
-            void await_resume() { }
-
-            TSslSocket* Socket;
-            bool* Alive = nullptr;
-        };
-        co_await TResumeWaiters { this };
+        }};
     }
 
     // Registered in Waiters while suspended; unregisters itself if destroyed first.
