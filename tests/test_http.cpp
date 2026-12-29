@@ -753,6 +753,63 @@ void test_http_write_body_full() {
     ASSERT_STREQ(fetch("/").c_str(), expected.c_str());
 }
 
+// A body cut by a closed connection is an error, never the end of the body.
+void test_http_request_body_cut() {
+    struct TOutcome {
+        std::string Body;
+        bool Failed = false;
+    };
+
+    // Reads the body the way the server wires it: TByteReader over a scripted socket.
+    auto readBody = [](const std::string& head, std::deque<std::string> chunks, bool full) {
+        TChunkedSocket socket{std::move(chunks)};
+        TByteReader<TChunkedSocket> reader(socket);
+        auto bodyReader = [&](char* buffer, size_t size) -> TFuture<ssize_t> {
+            co_return co_await reader.ReadSome(buffer, size);
+        };
+        auto chunkHeaderReader = [&]() -> TFuture<std::string> {
+            co_return co_await reader.ReadUntil("\r\n");
+        };
+        TRequest request(std::string(head), bodyReader, chunkHeaderReader);
+        TOutcome outcome;
+        auto task = [](TRequest& request, TOutcome& outcome, bool full) -> TFuture<void> {
+            try {
+                if (full) {
+                    outcome.Body = co_await request.ReadBodyFull();
+                } else {
+                    char buffer[16];
+                    ssize_t size;
+                    while ((size = co_await request.ReadBodySome(buffer, sizeof(buffer))) > 0) {
+                        outcome.Body.append(buffer, size);
+                    }
+                }
+            } catch (const std::exception&) {
+                outcome.Failed = true;
+            }
+        }(request, outcome, full);
+        EXPECT_TRUE(task.done());
+        return outcome;
+    };
+
+    const std::string contentLength = "POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\n";
+    const std::string chunked = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+    for (bool full : {true, false}) {
+        // Closed before Content-Length bytes arrived.
+        EXPECT_TRUE(readBody(contentLength, {"abc"}, full).Failed);
+        // Closed in the middle of a chunk.
+        EXPECT_TRUE(readBody(chunked, {"5\r\nHe"}, full).Failed);
+        // Closed before the last chunk.
+        EXPECT_TRUE(readBody(chunked, {"5\r\nHello\r\n"}, full).Failed);
+
+        auto whole = readBody(contentLength, {"0123456789"}, full);
+        EXPECT_FALSE(whole.Failed);
+        EXPECT_EQ(whole.Body, "0123456789");
+        whole = readBody(chunked, {"5\r\nHello\r\n0\r\n\r\n"}, full);
+        EXPECT_FALSE(whole.Failed);
+        EXPECT_EQ(whole.Body, "Hello");
+    }
+}
+
 // A chunked body ended with WriteLastChunk keeps the connection for the next request;
 // one the handler leaves unended closes it, so its client sees an incomplete response.
 void test_http_server_chunked_keep_alive() {
@@ -936,6 +993,7 @@ int main(int argc, char** argv) {
     ADD_TEST(unit_test, test_byte_reader_read_until_empty_delimiter);
     ADD_TEST(unit_test, test_http_write_body_full);
     ADD_TEST(unit_test, test_http_server_header_split_between_writes);
+    ADD_TEST(unit_test, test_http_request_body_cut);
     ADD_TEST(unit_test, test_http_server_chunked_keep_alive);
     RegisterTest("test_http_server_wait_hang_up", "TSelect", test_http_server_wait_hang_up<TSelect>);
 #if defined(__APPLE__) || defined(__FreeBSD__)
