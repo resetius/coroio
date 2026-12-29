@@ -193,7 +193,8 @@ private:
  *
  * Header string views (`Method()`, `Version()`, values in `Headers()`) reference
  * the internal header buffer and are valid for the lifetime of this object, so
- * it can be neither copied nor moved.
+ * it can be neither copied nor moved. Reading the body of a request built to
+ * send throws `std::logic_error`.
  *
  * `hangUpWaiter` completes when the client hangs up; `TWebServer` passes the
  * connection's `TSocket::Monitor()`.
@@ -311,7 +312,8 @@ private:
  * After that, only body-write methods may be called.
  *
  * A received response has its `StatusCode()` and `Headers()`, and its body is
- * read with `ReadBodySome()` through the client that received it.
+ * read with `ReadBodySome()` through the client that received it. Writing it
+ * throws `std::logic_error`.
  */
 class TResponse {
 public:

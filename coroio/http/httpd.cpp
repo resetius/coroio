@@ -404,6 +404,9 @@ TFuture<std::string> TRequest::ReadBodyFull() {
 }
 
 TFuture<ssize_t> TRequest::ReadBodySome(char* buffer, size_t size) {
+    if (!BodyReader_) {
+        throw std::logic_error("TRequest: a request built to send has no body to read");
+    }
     TRequestSource source{BodyReader_, ChunkHeaderReader_};
     co_return co_await Body_.ReadSome(source, buffer, size);
 }
@@ -451,6 +454,9 @@ void TResponse::SetHeader(const std::string& name, const std::string& value) {
 }
 
 TFuture<void> TResponse::CompleteWrite(const char* data, size_t size) {
+    if (!Writer_) {
+        throw std::logic_error("TResponse: a received response cannot be written");
+    }
     const char* p = data;
     size_t remaining = size;
     while (remaining != 0) {

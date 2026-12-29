@@ -1278,6 +1278,7 @@ void test_http_client_request() {
     EXPECT_EQ(request.Uri().Path(), "/api/run");
     EXPECT_EQ(request.Headers().at("content-length"), "8");
     EXPECT_TRUE(request.HasBody());
+    EXPECT_THROW(Now(request.ReadBodyFull()), std::logic_error);
 
     written.clear();
     const std::vector<std::pair<std::string, std::string>> invalid = {
@@ -1458,6 +1459,7 @@ void test_http_client_response_lifetime() {
     EXPECT_EQ(Now(first.ReadBodySome(buffer, sizeof(buffer))), 2);
     EXPECT_EQ(Now(first.ReadBodySome(buffer, sizeof(buffer))), 0);
     TResponse second = Now(client->Do(TRequest("GET", "/", {{"Host", "localhost"}})));
+    EXPECT_THROW(Now(second.SendHeaders()), std::logic_error);
     EXPECT_THROW(Now(first.ReadBodySome(buffer, sizeof(buffer))), std::logic_error);
     client.reset();
     EXPECT_THROW(Now(second.ReadBodySome(buffer, sizeof(buffer))), std::logic_error);
