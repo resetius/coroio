@@ -718,6 +718,7 @@ public:
      * @brief Sends a request and reads the status line and headers of its response.
      *
      * @throws std::logic_error if `IsReusable()` is false.
+     * @throws std::logic_error if `request` was received by a server rather than built to send.
      * @throws std::runtime_error if the response head is invalid or longer than
      *         `MaxHeaderBlockSize`, or the connection closes before it ends.
      */

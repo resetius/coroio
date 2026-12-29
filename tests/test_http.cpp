@@ -1296,6 +1296,14 @@ void test_http_client_request() {
     written.clear();
     Now(client.Do(TRequest("POST", "/", {{"Host", "localhost"}})));
     EXPECT_EQ(written, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+
+    // A received request is refused: its body is not in it
+    written.clear();
+    auto bodyReader = [](char*, size_t) -> TFuture<ssize_t> { co_return 0; };
+    TRequest received("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\n", bodyReader);
+    EXPECT_THROW(Now(client.Do(received)), std::logic_error);
+    EXPECT_TRUE(written.empty());
+    EXPECT_TRUE(client.IsReusable());
 }
 
 // The status line, the framing of the body, and when the connection takes another request.

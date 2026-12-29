@@ -179,6 +179,10 @@ void TBodyReader::ThrowCut() {
 }
 
 std::string_view THttpClientBase::StartRequest(const TRequest& request) {
+    // Its body is still on the connection it came from, so only its head would go out
+    if (request.BodyReader_) {
+        throw std::logic_error("THttpClient: a received request cannot be sent");
+    }
     if (!IsReusable()) {
         throw std::logic_error("THttpClient: the connection cannot take a request");
     }
