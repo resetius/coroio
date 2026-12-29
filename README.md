@@ -219,7 +219,7 @@ TAddress addr = co_await THostPort("example.com", 80).Resolve(resolver);
 ```
 TWebServer<TSocket>          accept loop + per-connection handler
 IRouter                      implement HandleRequest(TRequest&, TResponse&)
-TRequest                     method, URI, headers, body (Content-Length or chunked), WaitHangUp
+TRequest                     method, URI, headers, body (Content-Length or chunked, trailers), WaitHangUp
 TResponse                    SetStatus, SetHeader, SendHeaders, WriteBodyFull / WriteBodyChunk + WriteLastChunk (trailers)
 TUri                         path, query parameters, fragment
 ```
@@ -260,6 +260,30 @@ co_await req.WaitHangUp();                             // the client closed the 
 - It completes when the client closes the connection or shuts down its writing side, so a client that sends its request and then calls `shutdown(SHUT_WR)` counts as gone.
 - At most one `WaitHangUp()` per request may wait at a time.
 - epoll, kqueue and poll on Linux report hang-ups; on the others (select, uring, IOCP) the future throws `operation_not_supported` when awaited.
+
+---
+
+### HTTP client (`<coroio/http/httpd.hpp>`)
+
+`THttpClient<TSocket>` sends requests over a socket that the caller has connected, and reads responses with the body code of `TRequest`. `Do()` completes once the status line and headers are read; the body is then read as it arrives, so it may be endless.
+
+```cpp
+TSocket socket(poller, addr.Domain());
+co_await socket.Connect(addr);
+THttpClient<TSocket> client(std::move(socket));
+co_await client.Do("POST", "/api/run", {{"Host", "localhost"}}, "SELECT 1");
+int status = client.StatusCode();                      // client.Headers() too
+char buf[4096];
+while (ssize_t n = co_await client.ReadBodySome(buf, sizeof(buf))) {   // 0 at the end of the body
+    consume(buf, n);
+}
+const THeaders& trailers = client.Trailers();          // of a chunked body
+```
+- A Content-Length or chunked body cut by a closed connection throws; it never looks like the end of the body.
+- Header and trailer blocks over `MaxHeaderBlockSize` (1 MiB) throw.
+- Timeouts: `Any()` of the call and a `Sleep()`. The call that loses is destroyed, and the connection is unusable afterwards.
+- The next `Do()` on the connection may follow once `IsReusable()`: the body was read to its end, and neither side sent `Connection: close`.
+- TLS composes by the socket type: `THttpClient<TSslSocket<TSocket>>`.
 
 ---
 

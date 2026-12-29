@@ -545,4 +545,162 @@ private:
     std::ostringstream LogStream;
 };
 
+namespace NDetail {
+
+/// The part of `THttpClient` that does not depend on the socket type.
+class THttpClientBase {
+public:
+    /// Status code of the last response; 0 before the first one.
+    int StatusCode() const { return StatusCode_; }
+    /// Headers of the last response (views into its header block, valid until the next `Do()`).
+    const THeaders& Headers() const { return Headers_; }
+    /// Trailers of the last response, once its chunked body has been read to the end.
+    const THeaders& Trailers() const { return Body_.Trailers(); }
+    /// Returns `true` once the body of the last response has been read to its end.
+    bool BodyConsumed() const { return Body_.Consumed(); }
+    /**
+     * @brief Returns `true` if `Do()` may send another request on the connection.
+     *
+     * It may not while an operation is pending, until the body of the last
+     * response has been read to its end, after a response that ends the
+     * connection (`Connection: close` from either side, HTTP/1.0, or a body
+     * that lasts until the connection closes), and for good after an operation
+     * failed or its future was destroyed before it completed.
+     */
+    bool IsReusable() const { return Ready_ && KeepAlive_ && Body_.Consumed(); }
+
+protected:
+    // Checks the state and formats the request; the connection is busy until the head arrives.
+    std::string StartRequest(std::string_view method, std::string_view target,
+        const TResponseHeaders& headers, std::string_view body);
+    // Takes a response head; returns false for an interim (1xx) response, which is skipped.
+    bool TakeHead(std::string&& head);
+    // Checks the state; the connection is busy until the read completes.
+    void StartBodyRead();
+
+    TBodyReader Body_;
+    // False while an operation is pending, and for good after one failed or was abandoned
+    bool Ready_ = true;
+
+private:
+    std::string Head_;
+    int StatusCode_ = 0;
+    THeaders Headers_;
+    bool HeadRequest_ = false;
+    bool KeepAlive_ = true;
+};
+
+} // namespace NDetail
+
+/**
+ * @brief HTTP/1.1 client over one connected socket.
+ *
+ * `Do()` sends a request and completes once the status line and headers of the
+ * response have been read; `ReadBodySome()` then reads the body as it arrives,
+ * so a body may be endless. The body is framed by the code that reads the body
+ * of a `TRequest`: by Content-Length, chunked with trailers, or until the
+ * connection closes. A connection that closes before the end of a
+ * Content-Length or chunked body is an error, never the end of the body.
+ *
+ * The caller connects the socket and passes it in, owned by the client from
+ * then on. Any socket type with `ReadSome` and `WriteSome` works, e.g.
+ * `TPoller::TSocket` or `TSslSocket<TSocket>`.
+ *
+ * One operation at a time, on the thread of the socket's poller. A pending
+ * `Do()` or `ReadBodySome()` may be destroyed at any suspension point, as
+ * `Any()` does to the futures that lose: the connection is then unusable, and
+ * later calls throw `std::logic_error`. So a timeout is `Any()` of the call and
+ * a `Sleep()`. Destroy pending futures before the client.
+ *
+ * Header and trailer blocks longer than `MaxHeaderBlockSize` are an error.
+ * Interim (1xx) responses are skipped. The body of a response must be read to
+ * its end before the next request on the connection, see `IsReusable()`.
+ *
+ * @tparam TSocket A connected socket type.
+ *
+ * @code
+ * TSocket socket(poller, address.Domain());
+ * co_await socket.Connect(address);
+ * THttpClient<TSocket> client(std::move(socket));
+ * co_await client.Do("GET", "/", {{"Host", "localhost"}});
+ * char buffer[4096];
+ * while (ssize_t size = co_await client.ReadBodySome(buffer, sizeof(buffer))) {
+ *     std::cout << std::string_view(buffer, size);
+ * }
+ * @endcode
+ */
+template<typename TSocket>
+class THttpClient: public NDetail::THttpClientBase {
+public:
+    /// Takes a connected socket.
+    explicit THttpClient(TSocket&& socket)
+        : Socket_(std::move(socket))
+        , Reader_(Socket_)
+        , Source_{Reader_}
+    { }
+
+    THttpClient(const THttpClient&) = delete;
+    THttpClient& operator=(const THttpClient&) = delete;
+
+    /**
+     * @brief Sends a request and reads the status line and headers of its response.
+     *
+     * Adds `Content-Length` for a non-empty `body` unless `headers` has
+     * `Content-Length` or `Transfer-Encoding`. HTTP/1.1 needs a `Host` header.
+     * The arguments are not used after the first suspension, so they may be temporaries.
+     *
+     * @throws std::logic_error if `IsReusable()` is false.
+     * @throws std::invalid_argument if the method is not a token, the target is
+     *         empty or holds a control character or a space, or a header is
+     *         invalid as in `TResponse::SendHeaders()`; nothing is sent.
+     * @throws std::runtime_error if the response head is invalid or longer than
+     *         `MaxHeaderBlockSize`, or the connection closes before it ends.
+     */
+    TFuture<void> Do(std::string_view method, std::string_view target,
+        const TResponseHeaders& headers = {}, std::string_view body = {})
+    {
+        std::string request = StartRequest(method, target, headers, body);
+        co_await TByteWriter<TSocket>(Socket_).Write(request.data(), request.size());
+        while (!TakeHead(co_await Reader_.ReadUntil("\r\n\r\n", MaxHeaderBlockSize))) { }
+    }
+
+    /**
+     * @brief Reads up to `size` bytes of the response body into `buffer`.
+     *
+     * Bytes that were not read ahead with the head or a chunk-size line come
+     * straight from the socket into `buffer`.
+     *
+     * @return Bytes read, or 0 at the end of the body.
+     * @throws std::logic_error if an operation is pending or one failed or was abandoned.
+     * @throws std::runtime_error if the connection closes before the end of a
+     *         Content-Length or chunked body, or the chunked encoding is invalid.
+     */
+    TFuture<ssize_t> ReadBodySome(char* buffer, size_t size) {
+        StartBodyRead();
+        ssize_t bytesRead;
+        // A negative count is a retry hint of the socket
+        while ((bytesRead = co_await Body_.ReadSome(Source_, buffer, size)) < 0) { }
+        Ready_ = true;
+        co_return bytesRead;
+    }
+
+private:
+    // The reads of TBodyReader over the buffered reader of the connection
+    struct TSource {
+        TByteReader<TSocket>& Reader;
+
+        TFuture<ssize_t> ReadSome(char* buffer, size_t size) {
+            return Reader.ReadSome(buffer, size);
+        }
+
+        TFuture<std::string> ReadLine() {
+            co_return co_await Reader.ReadUntil("\r\n", MaxHeaderBlockSize);
+        }
+    };
+
+    TSocket Socket_;
+    TByteReader<TSocket> Reader_;
+    TSource Source_;
+};
+
 } // namespace NNet {

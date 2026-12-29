@@ -165,6 +165,77 @@ void TBodyReader::ThrowCut() {
     throw std::runtime_error("Connection closed before the end of the body");
 }
 
+std::string THttpClientBase::StartRequest(std::string_view method, std::string_view target,
+    const TResponseHeaders& headers, std::string_view body)
+{
+    if (!IsReusable()) {
+        throw std::logic_error("THttpClient: the connection cannot take a request");
+    }
+    // RFC 9112, section 3: the method is a token, SP and control characters would split the request line
+    if (method.empty() || !std::all_of(method.begin(), method.end(), IsTokenChar)) {
+        throw std::invalid_argument("invalid HTTP method: '" + std::string(method) + "'");
+    }
+    if (target.empty() || std::any_of(target.begin(), target.end(), [](char c) {
+        return static_cast<unsigned char>(c) <= ' ' || c == '\x7f';
+    })) {
+        throw std::invalid_argument("invalid HTTP request target: '" + std::string(target) + "'");
+    }
+    std::string request = std::string(method) + " " + std::string(target) + " HTTP/1.1\r\n";
+    AppendFields(request, headers);
+    if (!body.empty() && !headers.contains("Content-Length") && !headers.contains("Transfer-Encoding")) {
+        request += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    }
+    request += "\r\n";
+    request.append(body);
+    HeadRequest_ = method == "HEAD";
+    KeepAlive_ = !FieldIs(headers, "Connection", "close");
+    Ready_ = false;
+    return request;
+}
+
+bool THttpClientBase::TakeHead(std::string&& head) {
+    // RFC 9112, section 4: HTTP/1.x SP 3DIGIT [SP reason-phrase]
+    std::string_view statusLine(head.data(), head.find("\r\n"));
+    unsigned status = 0;
+    bool valid = statusLine.size() >= 12 && statusLine.starts_with("HTTP/1.")
+        && statusLine[7] >= '0' && statusLine[7] <= '9' && statusLine[8] == ' '
+        && (statusLine.size() == 12 || statusLine[12] == ' ');
+    if (valid) {
+        auto [ptr, ec] = std::from_chars(statusLine.data() + 9, statusLine.data() + 12, status);
+        valid = ec == std::errc() && ptr == statusLine.data() + 12 && status >= 100;
+    }
+    if (!valid) {
+        throw std::runtime_error("Invalid HTTP status line: '" + std::string(statusLine) + "'");
+    }
+    if (status < 200 && status != 101) {
+        return false;
+    }
+    const bool http10 = statusLine[7] == '0';
+    const size_t fieldsStart = statusLine.size() + 2;
+    StatusCode_ = status;
+    Headers_.clear();
+    Head_ = std::move(head);
+    ParseFields(std::string_view(Head_).substr(fieldsStart), Headers_);
+    // RFC 9112, section 6.3: these responses have no body, whatever their headers say
+    if (HeadRequest_ || status < 200 || status == 204 || status == 304) {
+        Body_.Start({}, false);
+    } else {
+        Body_.Start(Headers_, true);
+    }
+    // 101 switches the connection to another protocol
+    KeepAlive_ = KeepAlive_ && !http10 && status != 101 && !FieldIs(Headers_, "Connection", "close")
+        && !Body_.UntilClose();
+    Ready_ = true;
+    return true;
+}
+
+void THttpClientBase::StartBodyRead() {
+    if (!Ready_) {
+        throw std::logic_error("THttpClient: the connection is busy, or failed");
+    }
+    Ready_ = false;
+}
+
 } // namespace NDetail
 
 TUri::TUri(const std::string& uriStr) {
