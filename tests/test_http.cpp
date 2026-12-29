@@ -831,6 +831,46 @@ void test_http_request_body_cut() {
     }
 }
 
+// The CR and LF after a chunk may arrive in different reads.
+void test_http_request_chunk_crlf_split() {
+    const std::string head = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const std::string body = "5\r\nHello\r\n6\r\n World\r\n0\r\n\r\n";
+
+    // Reads the body the way the server wires it: TByteReader over a scripted socket.
+    auto readBody = [&](std::deque<std::string> chunks) {
+        TChunkedSocket socket{std::move(chunks)};
+        TByteReader<TChunkedSocket> reader(socket);
+        auto bodyReader = [&](char* buffer, size_t size) -> TFuture<ssize_t> {
+            co_return co_await reader.ReadSome(buffer, size);
+        };
+        auto chunkHeaderReader = [&]() -> TFuture<std::string> {
+            co_return co_await reader.ReadUntil("\r\n");
+        };
+        TRequest request(std::string(head), bodyReader, chunkHeaderReader);
+        std::string result;
+        auto task = [](TRequest& request, std::string& result) -> TFuture<void> {
+            try {
+                result = co_await request.ReadBodyFull();
+            } catch (const std::exception& ex) {
+                result = std::string("error: ") + ex.what();
+            }
+        }(request, result);
+        EXPECT_TRUE(task.done());
+        return result;
+    };
+
+    for (size_t i = 1; i < body.size(); ++i) {
+        EXPECT_EQ(readBody({body.substr(0, i), body.substr(i)}), "Hello World") << "split at " << i;
+    }
+    // Three reads, so that the CR and the LF can each arrive alone.
+    for (size_t i = 1; i < body.size(); ++i) {
+        for (size_t j = i + 1; j < body.size(); ++j) {
+            EXPECT_EQ(readBody({body.substr(0, i), body.substr(i, j - i), body.substr(j)}), "Hello World")
+                << "splits at " << i << " and " << j;
+        }
+    }
+}
+
 // A chunked body ended with WriteLastChunk keeps the connection for the next request;
 // one the handler leaves unended closes it, so its client sees an incomplete response.
 void test_http_server_chunked_keep_alive() {
@@ -1015,6 +1055,7 @@ int main(int argc, char** argv) {
     ADD_TEST(unit_test, test_http_write_body_full);
     ADD_TEST(unit_test, test_http_server_header_split_between_writes);
     ADD_TEST(unit_test, test_http_request_body_cut);
+    ADD_TEST(unit_test, test_http_request_chunk_crlf_split);
     ADD_TEST(unit_test, test_http_server_chunked_keep_alive);
     RegisterTest("test_http_server_wait_hang_up", "TSelect", test_http_server_wait_hang_up<TSelect>);
 #if defined(__APPLE__) || defined(__FreeBSD__)
