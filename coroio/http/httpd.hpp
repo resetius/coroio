@@ -97,7 +97,7 @@ public:
      * @brief Reads and returns the entire request body as a string.
      *
      * Buffers all data up to `Content-Length` or until the final chunk.
-     * Throws on connection close before body is complete.
+     * @throws std::runtime_error if the connection closes before the body is complete.
      */
     TFuture<std::string> ReadBodyFull();
     /**
@@ -105,6 +105,8 @@ public:
      *
      * Returns bytes read, `0` at end-of-body, or a negative retry hint.
      * Respects `Content-Length` and chunked encoding transparently.
+     *
+     * @throws std::runtime_error if the connection closes before the body is complete.
      */
     TFuture<ssize_t> ReadBodySome(char* buffer, size_t size);
     /// Returns `true` once the full body has been read.

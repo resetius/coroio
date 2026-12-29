@@ -266,6 +266,10 @@ TFuture<ssize_t> TRequest::ReadBodySome(char* buffer, size_t size) {
     if (BodyConsumed_) {
         co_return 0;
     }
+    if (size == 0) {
+        // A 0-byte read cannot be told from a closed connection
+        co_return 0;
+    }
     if (!Chunked_) {
         co_return co_await ReadBodySomeContentLength(buffer, size);
     } else {
@@ -280,6 +284,9 @@ TFuture<ssize_t> TRequest::ReadBodySomeContentLength(char* buffer, size_t size) 
         co_return 0;
     }
     ssize_t bytesRead = co_await BodyReader_(buffer, std::min(size, ContentLength_));
+    if (bytesRead == 0) {
+        throw std::runtime_error("Connection closed before the end of the request body");
+    }
     if (bytesRead > 0) {
         ContentLength_ -= bytesRead;
     }
@@ -314,6 +321,9 @@ TFuture<ssize_t> TRequest::ReadBodySomeChunked(char* buffer, size_t size) {
 
     size_t toRead = std::min(size, CurrentChunkSize_);
     ssize_t bytesRead = co_await BodyReader_(buffer, toRead);
+    if (bytesRead == 0) {
+        throw std::runtime_error("Connection closed before the end of the request body");
+    }
     if (bytesRead > 0) {
         CurrentChunkSize_ -= bytesRead;
         if (CurrentChunkSize_ == 0) {
