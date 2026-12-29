@@ -617,6 +617,50 @@ void test_byte_reader_read_until_empty_delimiter() {
     ASSERT_TRUE(rest == "abc");
 }
 
+// A read larger than the 1 KiB read-ahead of ReadUntil goes straight to the caller's buffer.
+void test_byte_reader_read_some_direct() {
+    const std::string data(64 * 1024, 'x');
+    TChunkedSocket socket{{"head\r\n" + data}};
+    std::string head;
+    ssize_t first = 0, second = 0;
+    auto task = [](TChunkedSocket& socket, std::string& head, ssize_t& first, ssize_t& second) -> TFuture<void> {
+        TByteReader<TChunkedSocket> reader(socket);
+        std::vector<char> buffer(128 * 1024);
+        head = co_await reader.ReadUntil("\r\n");
+        // The rest of the read-ahead, then the socket
+        first = co_await reader.ReadSome(buffer.data(), buffer.size());
+        second = co_await reader.ReadSome(buffer.data(), buffer.size());
+    }(socket, head, first, second);
+    ASSERT_TRUE(task.done());
+    task.await_resume();
+    EXPECT_EQ(head, "head\r\n");
+    EXPECT_EQ(first, 1024 - 6);
+    EXPECT_EQ(static_cast<size_t>(first + second), data.size());
+}
+
+void test_byte_reader_read_until_max_size() {
+    auto readUntil = [](const std::string& data, size_t maxSize) {
+        TChunkedSocket socket{{data}};
+        std::string result;
+        auto task = [](TChunkedSocket& socket, size_t maxSize, std::string& result) -> TFuture<void> {
+            TByteReader<TChunkedSocket> reader(socket);
+            try {
+                result = co_await reader.ReadUntil("\r\n\r\n", maxSize);
+            } catch (const std::runtime_error& ex) {
+                result = std::string("error: ") + ex.what();
+            }
+        }(socket, maxSize, result);
+        EXPECT_TRUE(task.done());
+        return result;
+    };
+
+    const std::string head = std::string(5000, 'x') + "\r\n\r\n";
+    EXPECT_EQ(readUntil(head + "rest", head.size()), head);
+    EXPECT_EQ(readUntil(head + "rest", head.size() - 1), "error: No delimiter within 5003 bytes");
+    // Fails at the limit, not when the connection closes
+    EXPECT_EQ(readUntil(std::string(100000, 'x'), 2048), "error: No delimiter within 2048 bytes");
+}
+
 void test_http_server_header_split_between_writes() {
     using TSocket = TDefaultPoller::TSocket;
 
@@ -871,6 +915,40 @@ void test_http_request_chunk_crlf_split() {
     }
 }
 
+// Trailers after the last chunk are parsed, not taken for a broken body.
+void test_http_request_trailers() {
+    using TFields = std::map<std::string, std::string>;
+    // The body or "error", and the trailers
+    auto readBody = [](const std::string& body) {
+        TChunkedSocket socket{{body}};
+        TByteReader<TChunkedSocket> reader(socket);
+        auto bodyReader = [&](char* buffer, size_t size) -> TFuture<ssize_t> {
+            co_return co_await reader.ReadSome(buffer, size);
+        };
+        auto chunkHeaderReader = [&]() -> TFuture<std::string> {
+            co_return co_await reader.ReadUntil("\r\n");
+        };
+        TRequest request("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", bodyReader, chunkHeaderReader);
+        EXPECT_TRUE(request.HasBody());
+        std::string result;
+        auto task = [](TRequest& request, std::string& result) -> TFuture<void> {
+            try {
+                result = co_await request.ReadBodyFull();
+            } catch (const std::runtime_error&) {
+                result = "error";
+            }
+        }(request, result);
+        EXPECT_TRUE(task.done());
+        return std::make_pair(result, TFields(request.Trailers().begin(), request.Trailers().end()));
+    };
+
+    auto [body, trailers] = readBody("5\r\nHello\r\n0\r\nX-Rows: 1\r\nx-seconds:\t0.5\r\n\r\n");
+    EXPECT_EQ(body, "Hello");
+    EXPECT_EQ(trailers, (TFields{{"X-Rows", "1"}, {"x-seconds", "0.5"}}));
+    // Closed in the trailers
+    EXPECT_EQ(readBody("5\r\nHello\r\n0\r\nX-Rows: 1\r\n").first, "error");
+}
+
 // Content-Length and chunk sizes must be whole numbers that fit size_t.
 void test_http_request_size_parsing() {
     auto readChunked = [](const std::string& body) {
@@ -1101,10 +1179,13 @@ int main(int argc, char** argv) {
     ADD_TEST(unit_test, test_byte_reader_read_until_1024_boundary);
     ADD_TEST(unit_test, test_byte_reader_read_until_two_delimiters);
     ADD_TEST(unit_test, test_byte_reader_read_until_empty_delimiter);
+    ADD_TEST(unit_test, test_byte_reader_read_some_direct);
+    ADD_TEST(unit_test, test_byte_reader_read_until_max_size);
     ADD_TEST(unit_test, test_http_write_body_full);
     ADD_TEST(unit_test, test_http_server_header_split_between_writes);
     ADD_TEST(unit_test, test_http_request_body_cut);
     ADD_TEST(unit_test, test_http_request_chunk_crlf_split);
+    ADD_TEST(unit_test, test_http_request_trailers);
     ADD_TEST(unit_test, test_http_request_size_parsing);
     ADD_TEST(unit_test, test_http_server_chunked_keep_alive);
     RegisterTest("test_http_server_wait_hang_up", "TSelect", test_http_server_wait_hang_up<TSelect>);

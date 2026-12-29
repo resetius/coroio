@@ -39,6 +39,119 @@ using THeaders = std::map<std::string_view, std::string_view, THeaderNameLess>;
 /// Response headers: names compare case-insensitively; the first-seen spelling of a name is kept.
 using TResponseHeaders = std::map<std::string, std::string, THeaderNameLess>;
 
+/// The longest header or trailer block that is read: 1 MiB. A longer one is an error, never truncated.
+inline constexpr size_t MaxHeaderBlockSize = 1 << 20;
+
+namespace NDetail {
+
+/**
+ * @brief Reads a received body as its message frames it (RFC 9112, section 6).
+ *
+ * The body ends after Content-Length bytes, at the last chunk of a chunked body
+ * and its trailers, or when the connection closes. A connection that closes
+ * before the end of a Content-Length or chunked body is an error, never the end
+ * of the body. Shared by `TRequest` and `THttpClient`.
+ *
+ * `TSource` provides `TFuture<ssize_t> ReadSome(char*, size_t)`, which returns
+ * 0 when the connection is closed and a negative retry hint, and
+ * `TFuture<std::string> ReadLine()`, which returns a line with its CRLF.
+ */
+class TBodyReader {
+public:
+    /**
+     * @brief Takes the framing from the headers of a message.
+     *
+     * Without Content-Length and chunked Transfer-Encoding the body is empty,
+     * or with `untilClose` lasts until the connection closes.
+     *
+     * @throws std::runtime_error if Content-Length is not a number.
+     */
+    void Start(const THeaders& headers, bool untilClose);
+    /// Returns `true` once the whole body has been read; at once for an empty body.
+    bool Consumed() const { return Consumed_; }
+    /// Returns `true` if the body lasts until the connection closes.
+    bool UntilClose() const { return Mode_ == EMode::UntilClose; }
+    /// Bytes left of a Content-Length body; 0 for other bodies.
+    size_t ContentLengthLeft() const { return Mode_ == EMode::Length ? Left_ : 0; }
+    /// Trailers of a chunked body, once it has been read to its end.
+    const THeaders& Trailers() const { return Trailers_; }
+
+    /**
+     * @brief Reads up to `size` bytes of the body into `buffer`.
+     *
+     * Returns bytes read, 0 at the end of the body, or a negative retry hint.
+     *
+     * @throws std::runtime_error if the connection closes before the end of a
+     *         Content-Length or chunked body, or the chunked encoding is invalid.
+     */
+    template<typename TSource>
+    TFuture<ssize_t> ReadSome(TSource& source, char* buffer, size_t size) {
+        // A 0-byte read cannot be told from a closed connection
+        if (Consumed_ || size == 0) {
+            co_return 0;
+        }
+        if (Mode_ == EMode::Chunked && Left_ == 0) {
+            StartChunk(co_await source.ReadLine());
+            if (Left_ == 0) {
+                while (AddTrailer(co_await source.ReadLine())) { }
+                co_return 0;
+            }
+        }
+        ssize_t bytesRead = co_await source.ReadSome(buffer, Mode_ == EMode::UntilClose ? size : std::min(size, Left_));
+        if (bytesRead == 0) {
+            if (Mode_ != EMode::UntilClose) {
+                ThrowCut();
+            }
+            Consumed_ = true;
+        } else if (bytesRead > 0 && Mode_ != EMode::UntilClose) {
+            Left_ -= bytesRead;
+            if (Left_ == 0 && Mode_ == EMode::Chunked) {
+                co_await ReadCrLf(source);
+            } else if (Left_ == 0) {
+                Consumed_ = true;
+            }
+        }
+        co_return bytesRead;
+    }
+
+private:
+    // Takes a chunk-size line; a zero size is the last chunk.
+    void StartChunk(std::string_view line);
+    // Takes a trailer line; returns false at the empty line that ends the trailers.
+    bool AddTrailer(std::string_view line);
+    [[noreturn]] static void ThrowCut();
+
+    template<typename TSource>
+    TFuture<void> ReadCrLf(TSource& source) {
+        char crlf[2];
+        size_t got = 0;
+        // ReadSome may deliver the two bytes separately
+        while (got < 2) {
+            auto size = co_await source.ReadSome(crlf + got, 2 - got);
+            if (size == 0) {
+                ThrowCut();
+            }
+            if (size > 0) {
+                got += size;
+            }
+        }
+        if (crlf[0] != '\r' || crlf[1] != '\n') {
+            throw std::runtime_error("Invalid chunked encoding");
+        }
+    }
+
+    enum class EMode { Length, Chunked, UntilClose };
+    EMode Mode_ = EMode::Length;
+    // Of the Content-Length body or of the current chunk
+    size_t Left_ = 0;
+    bool Consumed_ = true;
+    // Trailers_ views it
+    std::string TrailerBlock_;
+    THeaders Trailers_;
+};
+
+} // namespace NDetail
+
 /**
  * @brief Parsed HTTP request URI: `/path?key=value&...#fragment`.
  *
@@ -115,6 +228,8 @@ public:
     bool RequireConnectionClose() const;
     /// All request headers as a `name → value` map (views into the header buffer).
     const THeaders& Headers() const;
+    /// Trailers of a chunked body, once it has been read to its end.
+    const THeaders& Trailers() const;
     /**
      * @brief Completes when the client closes the connection or shuts down its writing side.
      *
@@ -135,17 +250,11 @@ private:
     void ParseRequestLine();
     void ParseHeaders();
 
-    TFuture<ssize_t> ReadBodySomeContentLength(char* buffer, size_t size);
-    TFuture<ssize_t> ReadBodySomeChunked(char* buffer, size_t size);
-
     std::string Header_;
     size_t HeaderStartPos_ = 0;
     THeaders Headers_;
-    size_t ContentLength_ = 0;
     bool HasBody_ = false;
-    bool Chunked_ = false;
-    bool BodyConsumed_ = false;
-    size_t CurrentChunkSize_ = 0;
+    NDetail::TBodyReader Body_;
     std::function<TFuture<ssize_t>(char*, size_t)> BodyReader_;
     std::function<TFuture<std::string>()> ChunkHeaderReader_;
     std::function<TFuture<void>()> HangUpWaiter_;
