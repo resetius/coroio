@@ -632,7 +632,7 @@ public:
     bool IsReusable() const { return Ready_ && KeepAlive_ && BodyDone_; }
 
 protected:
-    // Checks the state; returns the bytes to send. The connection is busy until the head arrives.
+    // Checks the state and copies the bytes to send; the connection is busy until the head arrives.
     std::string_view StartRequest(const TRequest& request);
     // Takes a response head; returns nothing for an interim (1xx) response, which is skipped.
     std::optional<TResponse> TakeHead(std::string_view head);
@@ -654,6 +654,8 @@ private:
     bool HeadRequest_ = false;
     // The last response holds it weakly, so its reads fail once the client is gone or sends again
     std::shared_ptr<THttpClientBase*> Exchange_;
+    // The head and body being sent, so the request may die once Do() returns
+    std::string Request_;
 };
 
 } // namespace NDetail
@@ -678,8 +680,8 @@ private:
  * later calls throw `std::logic_error`. So a timeout is `Any()` of the call and
  * a `Sleep()`.
  *
- * Lifetime: `Do()` reads its request until it completes; a temporary in the
- * `co_await` expression lives long enough. A response reads its body through
+ * Lifetime: `Do()` copies its request before it suspends, so the request may be
+ * destroyed once `Do()` returns its future. A response reads its body through
  * the client, until the next `Do()` and while the client lives; after that its
  * reads throw `std::logic_error`. Destroy pending futures before the client and
  * the response.
@@ -716,6 +718,8 @@ public:
 
     /**
      * @brief Sends a request and reads the status line and headers of its response.
+     *
+     * Copies the request first: it may be destroyed as soon as `Do()` returns its future.
      *
      * @throws std::logic_error if `IsReusable()` is false.
      * @throws std::logic_error if `request` was received by a server rather than built to send.

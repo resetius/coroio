@@ -190,7 +190,8 @@ std::string_view THttpClientBase::StartRequest(const TRequest& request) {
     KeepAlive_ = !request.RequireConnectionClose();
     Ready_ = false;
     Exchange_.reset();
-    return request.Header_;
+    Request_ = request.Header_;
+    return Request_;
 }
 
 std::optional<TResponse> THttpClientBase::TakeHead(std::string_view head) {
@@ -201,6 +202,8 @@ std::optional<TResponse> THttpClientBase::TakeHead(std::string_view head) {
     }
     KeepAlive_ = KeepAlive_ && !response.IsClosed();
     BodyDone_ = response.BodyConsumed();
+    // Sent, so its memory goes; after an abandoned write it stays with the client
+    std::string().swap(Request_);
     Exchange_ = std::make_shared<THttpClientBase*>(this);
     response.Client_ = Exchange_;
     Ready_ = true;

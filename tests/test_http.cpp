@@ -1770,6 +1770,33 @@ void test_http_client_cut() {
     EXPECT_TRUE(refused);
 }
 
+// Do() copies its request, so a temporary request may die while the write is pending.
+template<typename TPoller>
+void test_http_client_temporary_request() {
+    using TSocket = typename TPoller::TSocket;
+    TLoop<TPoller> loop;
+    TClientTestRouter router(loop.Poller());
+    TAddress address{"127.0.0.1", GetFreePort()};
+    auto server = StartServer(loop.Poller(), address, router);
+
+    // Larger than a socket buffer, so the write waits
+    const std::string sent(16 << 20, 'r');
+    std::string received;
+    auto task = [](TPoller& poller, TAddress address, const std::string& sent, std::string& received) -> TFuture<void> {
+        TSocket socket(poller, address.Domain());
+        co_await socket.Connect(address);
+        THttpClient<TSocket> client(std::move(socket));
+        auto pending = client.Do(TRequest("POST", "/echo", {{"Host", "localhost"}}, sent));
+        TResponse response = co_await pending;
+        std::vector<char> buffer(64 * 1024);
+        while (ssize_t size = co_await response.ReadBodySome(buffer.data(), buffer.size())) {
+            received.append(buffer.data(), size);
+        }
+    }(loop.Poller(), address, sent, received);
+    Complete(loop, task);
+    EXPECT_TRUE(received == sent);
+}
+
 // Do() and ReadBodySome() lose a race with a timer, as with a read timeout: they are destroyed
 // while they wait, the connection is unusable, and the answer that comes later wakes nothing.
 template<typename TPoller>
@@ -1889,6 +1916,7 @@ int main(int argc, char** argv) {
     ADD_TEST(unit_test, test_http_client_abandon_scripted);
     poller_test(test_http_client_server);
     poller_test(test_http_client_endless);
+    poller_test(test_http_client_temporary_request);
     poller_test(test_http_client_cut);
     poller_test(test_http_client_abandon);
     RegisterTest("test_http_server_wait_hang_up", "TSelect", test_http_server_wait_hang_up<TSelect>);

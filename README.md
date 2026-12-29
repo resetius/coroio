@@ -283,7 +283,7 @@ const TResponseHeaders& trailers = response.Trailers(); // of a chunked body
 - A zero-size read returns 0 without reading; the end of the body is a 0 from a non-zero read, or `BodyConsumed()`.
 - A Content-Length or chunked body cut by a closed connection throws; it never looks like the end of the body.
 - `TRequest` adds `Content-Length` to a body the headers do not frame, and `Content-Length: 0` to an empty POST, PUT or PATCH.
-- A response reads its body through the client, until the next `Do()` and while the client lives; later reads throw `std::logic_error`. `Do()` reads its request until it completes.
+- A response reads its body through the client, until the next `Do()` and while the client lives; later reads throw `std::logic_error`. `Do()` copies its request, which may be destroyed as soon as `Do()` returns its future.
 - Header and trailer blocks over `MaxHeaderBlockSize` (1 MiB) throw.
 - Timeouts: `Any()` of the call and a `Sleep()`. The call that loses is destroyed, and the connection is unusable afterwards.
 - The next `Do()` on the connection may follow once `IsReusable()`: the body was read to its end, and neither side sent `Connection: close`.
