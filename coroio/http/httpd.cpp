@@ -302,8 +302,18 @@ TFuture<ssize_t> TRequest::ReadBodySomeChunked(char* buffer, size_t size) {
 
     auto readCrLf = [&]() -> TFuture<void> {
         char crlf[2];
-        auto size = co_await BodyReader_(crlf, 2);
-        if (size != 2 || crlf[0] != '\r' || crlf[1] != '\n') {
+        size_t got = 0;
+        // ReadSome may deliver the two bytes separately
+        while (got < 2) {
+            auto size = co_await BodyReader_(crlf + got, 2 - got);
+            if (size == 0) {
+                throw std::runtime_error("Connection closed before the end of the request body");
+            }
+            if (size > 0) {
+                got += size;
+            }
+        }
+        if (crlf[0] != '\r' || crlf[1] != '\n') {
             throw std::runtime_error("Invalid chunked encoding");
         }
         co_return;
