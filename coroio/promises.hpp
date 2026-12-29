@@ -141,7 +141,8 @@ struct TSuspendedCall {
         return false;
     }
 
-    bool await_suspend(std::coroutine_handle<>) {
+    // noexcept: a throw would leave Alive pointing at this ended call, or resume a destroyed frame
+    bool await_suspend(std::coroutine_handle<>) noexcept {
         // On this stack: fn may destroy the frame and this awaiter in it
         bool alive = true;
         Alive = &alive;
