@@ -1,5 +1,6 @@
 #include "httpd.hpp"
 
+#include <charconv>
 #include <stdexcept>
 #include <system_error>
 
@@ -56,6 +57,18 @@ void AppendFields(std::string& out, const TResponseHeaders& fields) {
         }
         out += name + ": " + value + "\r\n";
     }
+}
+
+// Parses the whole field as a number; trailing SP/HTAB (OWS) is allowed.
+size_t ParseSize(std::string_view text, int base, const char* what) {
+    size_t end = text.find_last_not_of(" \t");
+    text = text.substr(0, end == std::string_view::npos ? 0 : end + 1);
+    size_t value = 0;
+    auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value, base);
+    if (ec != std::errc() || ptr != text.data() + text.size()) {
+        throw std::runtime_error(std::string("Invalid ") + what);
+    }
+    return value;
 }
 
 } // namespace
@@ -181,7 +194,7 @@ void TRequest::ParseHeaders() {
 
     auto maybeContentLength = Headers_.find("Content-Length");;
     if (maybeContentLength != Headers_.end()) {
-        ContentLength_ = std::stoi(std::string(maybeContentLength->second));
+        ContentLength_ = ParseSize(maybeContentLength->second, 10, "Content-Length");
         HasBody_ = ContentLength_ > 0;
     }
 
@@ -321,7 +334,12 @@ TFuture<ssize_t> TRequest::ReadBodySomeChunked(char* buffer, size_t size) {
 
     if (CurrentChunkSize_ == 0) {
         auto line = co_await ChunkHeaderReader_();
-        CurrentChunkSize_ = std::stoul(line, nullptr, 16);
+        // The line includes its CRLF
+        if (!line.ends_with("\r\n")) {
+            throw std::runtime_error("Invalid chunked encoding");
+        }
+        line.resize(line.size() - 2);
+        CurrentChunkSize_ = ParseSize(std::string_view(line).substr(0, line.find(';')), 16, "chunk size");
         if (CurrentChunkSize_ == 0) {
             BodyConsumed_ = true;
             co_await readCrLf();
