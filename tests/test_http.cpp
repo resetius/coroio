@@ -871,6 +871,55 @@ void test_http_request_chunk_crlf_split() {
     }
 }
 
+// Content-Length and chunk sizes must be whole numbers that fit size_t.
+void test_http_request_size_parsing() {
+    auto readChunked = [](const std::string& body) {
+        TChunkedSocket socket{{body}};
+        TByteReader<TChunkedSocket> reader(socket);
+        auto bodyReader = [&](char* buffer, size_t size) -> TFuture<ssize_t> {
+            co_return co_await reader.ReadSome(buffer, size);
+        };
+        auto chunkHeaderReader = [&]() -> TFuture<std::string> {
+            co_return co_await reader.ReadUntil("\r\n");
+        };
+        TRequest request("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", bodyReader, chunkHeaderReader);
+        std::string result;
+        auto task = [](TRequest& request, std::string& result) -> TFuture<void> {
+            try {
+                result = co_await request.ReadBodyFull();
+            } catch (const std::runtime_error&) {
+                result = "error";
+            }
+        }(request, result);
+        EXPECT_TRUE(task.done());
+        return result;
+    };
+
+    auto parseLength = [](const std::string& value) {
+        try {
+            TRequest request("POST / HTTP/1.1\r\nContent-Length: " + value + "\r\n\r\n", {}, {});
+            return true;
+        } catch (const std::runtime_error&) {
+            return false;
+        }
+    };
+
+    for (const char* bad : {"-1", "+1", "12abc", "1 2", "12\r", "12\n", "", "abc", "99999999999999999999999"}) {
+        EXPECT_FALSE(parseLength(bad)) << bad;
+    }
+    for (const char* good : {"0", "12", "3000000000", "12 "}) {
+        EXPECT_TRUE(parseLength(good)) << good;
+    }
+
+    for (const char* bad : {"5x", "-5", "+5", "0x5", " 5", "5\n", "5\r", "", "zz", "ffffffffffffffffffff"}) {
+        EXPECT_EQ(readChunked(std::string(bad) + "\r\nHello\r\n0\r\n\r\n"), "error") << bad;
+    }
+    EXPECT_EQ(readChunked("5\r\nHello\r\n0\r\n\r\n"), "Hello");
+    EXPECT_EQ(readChunked("A\r\n0123456789\r\n0\r\n\r\n"), "0123456789");
+    EXPECT_EQ(readChunked("5;name=value\r\nHello\r\n0\r\n\r\n"), "Hello");
+    EXPECT_EQ(readChunked("5 ;ext\r\nHello\r\n0;last\r\n\r\n"), "Hello");
+}
+
 // A chunked body ended with WriteLastChunk keeps the connection for the next request;
 // one the handler leaves unended closes it, so its client sees an incomplete response.
 void test_http_server_chunked_keep_alive() {
@@ -1056,6 +1105,7 @@ int main(int argc, char** argv) {
     ADD_TEST(unit_test, test_http_server_header_split_between_writes);
     ADD_TEST(unit_test, test_http_request_body_cut);
     ADD_TEST(unit_test, test_http_request_chunk_crlf_split);
+    ADD_TEST(unit_test, test_http_request_size_parsing);
     ADD_TEST(unit_test, test_http_server_chunked_keep_alive);
     RegisterTest("test_http_server_wait_hang_up", "TSelect", test_http_server_wait_hang_up<TSelect>);
 #if defined(__APPLE__) || defined(__FreeBSD__)
