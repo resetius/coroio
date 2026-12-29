@@ -252,6 +252,7 @@ Reading the request body:
 std::string body = co_await req.ReadBodyFull();        // slurp entire body
 ssize_t n = co_await req.ReadBodySome(buf, size);      // streaming
 ```
+- A zero-size read returns 0 without reading; the end of the body is a 0 from a non-zero read, or `BodyConsumed()`.
 
 Stopping work for a client that has gone:
 ```cpp
@@ -279,6 +280,7 @@ while (ssize_t n = co_await client.ReadBodySome(buf, sizeof(buf))) {   // 0 at t
 }
 const THeaders& trailers = client.Trailers();          // of a chunked body
 ```
+- A zero-size read returns 0 without reading; the end of the body is a 0 from a non-zero read, or `BodyConsumed()`.
 - A Content-Length or chunked body cut by a closed connection throws; it never looks like the end of the body.
 - `Do()` adds `Content-Length` to a body the headers do not frame, and `Content-Length: 0` to an empty POST, PUT or PATCH.
 - Header and trailer blocks over `MaxHeaderBlockSize` (1 MiB) throw.

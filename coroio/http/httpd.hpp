@@ -80,6 +80,8 @@ public:
      * @brief Reads up to `size` bytes of the body into `buffer`.
      *
      * Returns bytes read, 0 at the end of the body, or a negative retry hint.
+     * A zero-size read returns 0 without reading; the end of the body is a 0
+     * from a non-zero read, or `Consumed()`.
      *
      * @throws std::runtime_error if the connection closes before the end of a
      *         Content-Length or chunked body, or the chunked encoding is invalid.
@@ -217,6 +219,8 @@ public:
      * @brief Reads up to `size` bytes of the request body into `buffer`.
      *
      * Returns bytes read, `0` at end-of-body, or a negative retry hint.
+     * A zero-size read returns `0` without reading; the end of the body is a `0`
+     * from a non-zero read, or `BodyConsumed()`.
      * Respects `Content-Length` and chunked encoding transparently.
      *
      * @throws std::runtime_error if the connection closes before the body is complete.
@@ -670,6 +674,9 @@ public:
      *
      * Bytes that were not read ahead with the head or a chunk-size line come
      * straight from the socket into `buffer`.
+     *
+     * A zero-size read returns 0 without reading; the end of the body is a 0
+     * from a non-zero read, or `BodyConsumed()`.
      *
      * @return Bytes read, or 0 at the end of the body.
      * @throws std::logic_error if an operation is pending or one failed or was abandoned.
