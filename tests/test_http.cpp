@@ -1788,7 +1788,7 @@ void test_http_client_temporary_request() {
         TSocket socket(poller, address.Domain());
         co_await socket.Connect(address);
         THttpClient<TSocket> client(std::move(socket));
-        auto pending = client.Do(TRequest("POST", "/echo", {{"Host", "localhost"}}, sent));
+        auto pending = client.Do(TRequest("POST", "/echo", {{"Host", "localhost"}, {"Connection", "close"}}, sent));
         TResponse response = co_await pending;
         std::vector<char> buffer(64 * 1024);
         while (ssize_t size = co_await response.ReadBodySome(buffer.data(), buffer.size())) {
@@ -1797,6 +1797,8 @@ void test_http_client_temporary_request() {
     }(loop.Poller(), address, sent, received);
     Complete(loop, task);
     EXPECT_TRUE(received == sent);
+    // The server ends the connection, so its handler does not outlive the test
+    EXPECT_TRUE(StepUntil(loop, [&] { return router.Finished == router.Started; }));
 }
 
 // Do() and ReadBodySome() lose a race with a timer, as with a read timeout: they are destroyed
