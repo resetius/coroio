@@ -798,8 +798,8 @@ void test_http_request_body_cut() {
         EXPECT_TRUE(readBody(contentLength, {"abc"}, full).Failed);
         // Closed in the middle of a chunk.
         EXPECT_TRUE(readBody(chunked, {"5\r\nHe"}, full).Failed);
-        // Closed before the last chunk.
-        EXPECT_TRUE(readBody(chunked, {"5\r\nHello\r\n"}, full).Failed);
+        // Closed in the middle of a later chunk.
+        EXPECT_TRUE(readBody(chunked, {"5\r\nHello\r\n6\r\n Wor"}, full).Failed);
 
         auto whole = readBody(contentLength, {"0123456789"}, full);
         EXPECT_FALSE(whole.Failed);
@@ -807,6 +807,27 @@ void test_http_request_body_cut() {
         whole = readBody(chunked, {"5\r\nHello\r\n0\r\n\r\n"}, full);
         EXPECT_FALSE(whole.Failed);
         EXPECT_EQ(whole.Body, "Hello");
+    }
+
+    // A 0-byte read of an unread body is not an end-of-body.
+    for (const std::string& head : {contentLength, chunked}) {
+        TChunkedSocket socket{{"5\r\nHello\r\n0\r\n\r\n"}};
+        TByteReader<TChunkedSocket> reader(socket);
+        auto bodyReader = [&](char* buffer, size_t size) -> TFuture<ssize_t> {
+            co_return co_await reader.ReadSome(buffer, size);
+        };
+        auto chunkHeaderReader = [&]() -> TFuture<std::string> {
+            co_return co_await reader.ReadUntil("\r\n");
+        };
+        TRequest request(std::string(head), bodyReader, chunkHeaderReader);
+        ssize_t size = -2;
+        auto task = [](TRequest& request, ssize_t& size) -> TFuture<void> {
+            char buffer[1];
+            size = co_await request.ReadBodySome(buffer, 0);
+        }(request, size);
+        EXPECT_TRUE(task.done());
+        EXPECT_EQ(size, 0);
+        EXPECT_FALSE(request.BodyConsumed());
     }
 }
 

@@ -266,6 +266,10 @@ TFuture<ssize_t> TRequest::ReadBodySome(char* buffer, size_t size) {
     if (BodyConsumed_) {
         co_return 0;
     }
+    if (size == 0) {
+        // A 0-byte read cannot be told from a closed connection
+        co_return 0;
+    }
     if (!Chunked_) {
         co_return co_await ReadBodySomeContentLength(buffer, size);
     } else {
