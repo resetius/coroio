@@ -1499,6 +1499,15 @@ void test_http_client_abandon_scripted() {
     }
 }
 
+// Field values compare without case and without trailing whitespace.
+void test_http_field_values() {
+    auto fetched = Fetch({"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked \r\n\r\n5\r\nHello\r\n0\r\n\r\n"});
+    EXPECT_EQ(fetched.Error, "");
+    EXPECT_EQ(fetched.Body, "Hello");
+    EXPECT_TRUE(fetched.Reusable);
+    EXPECT_FALSE(Fetch({"HTTP/1.1 200 OK\r\nConnection: Close \r\nContent-Length: 0\r\n\r\n"}).Reusable);
+}
+
 namespace {
 
 std::string LargeBody() {
@@ -1918,6 +1927,7 @@ int main(int argc, char** argv) {
     ADD_TEST(unit_test, test_http_client_direct_read);
     ADD_TEST(unit_test, test_http_client_response_lifetime);
     ADD_TEST(unit_test, test_http_client_abandon_scripted);
+    ADD_TEST(unit_test, test_http_field_values);
     poller_test(test_http_client_server);
     poller_test(test_http_client_endless);
     poller_test(test_http_client_temporary_request);

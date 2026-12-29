@@ -93,9 +93,12 @@ void ParseFields(std::string_view lines, TFields& fields) {
         if (colonPos != std::string_view::npos) {
             std::string_view name = line.substr(0, colonPos);
             std::string_view value = line.substr(colonPos + 1);
-            // Trim leading spaces from value
+            // Trim leading and trailing SP/HTAB (OWS) from value
             while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
                 value.remove_prefix(1);
+            }
+            while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
+                value.remove_suffix(1);
             }
             fields.insert_or_assign(typename TFields::key_type(name), typename TFields::mapped_type(value));
         }
@@ -107,7 +110,9 @@ void ParseFields(std::string_view lines, TFields& fields) {
 template<typename TFields>
 bool FieldIs(const TFields& fields, std::string_view name, std::string_view value) {
     auto it = fields.find(name);
-    return it != fields.end() && it->second == value;
+    // Values compare like field names, without case
+    THeaderNameLess less;
+    return it != fields.end() && !less(it->second, value) && !less(value, it->second);
 }
 
 // The readers of a TRequest in the form NDetail::TBodyReader takes.
