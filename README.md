@@ -219,8 +219,8 @@ TAddress addr = co_await THostPort("example.com", 80).Resolve(resolver);
 ```
 TWebServer<TSocket>          accept loop + per-connection handler
 IRouter                      implement HandleRequest(TRequest&, TResponse&)
-TRequest                     method, URI, headers, body (Content-Length or chunked, trailers), WaitHangUp
-TResponse                    SetStatus, SetHeader, SendHeaders, WriteBodyFull / WriteBodyChunk + WriteLastChunk (trailers)
+TRequest                     method, URI, headers, body (Content-Length or chunked, trailers), WaitHangUp; built to send by a client
+TResponse                    SetStatus, SetHeader, SendHeaders, WriteBodyFull / WriteBodyChunk + WriteLastChunk (trailers); received by a client
 TUri                         path, query parameters, fragment
 ```
 
@@ -266,23 +266,24 @@ co_await req.WaitHangUp();                             // the client closed the 
 
 ### HTTP client (`<coroio/http/httpd.hpp>`)
 
-`THttpClient<TSocket>` sends requests over a socket that the caller has connected, and reads responses with the body code of `TRequest`. `Do()` completes once the status line and headers are read; the body is then read as it arrives, so it may be endless.
+`THttpClient<TSocket>` mirrors the server: it writes a `TRequest` over a socket that the caller has connected and reads a `TResponse`, with the same header and body code. `Do()` completes once the status line and headers are read; the body is then read as it arrives, so it may be endless.
 
 ```cpp
 TSocket socket(poller, addr.Domain());
 co_await socket.Connect(addr);
 THttpClient<TSocket> client(std::move(socket));
-co_await client.Do("POST", "/api/run", {{"Host", "localhost"}}, "SELECT 1");
-int status = client.StatusCode();                      // client.Headers() too
+TResponse response = co_await client.Do(TRequest("POST", "/api/run", {{"Host", "localhost"}}, "SELECT 1"));
+int status = response.StatusCode();                    // response.Headers() too
 char buf[4096];
-while (ssize_t n = co_await client.ReadBodySome(buf, sizeof(buf))) {   // 0 at the end of the body
+while (ssize_t n = co_await response.ReadBodySome(buf, sizeof(buf))) {  // 0 at the end of the body
     consume(buf, n);
 }
-const THeaders& trailers = client.Trailers();          // of a chunked body
+const TResponseHeaders& trailers = response.Trailers(); // of a chunked body
 ```
 - A zero-size read returns 0 without reading; the end of the body is a 0 from a non-zero read, or `BodyConsumed()`.
 - A Content-Length or chunked body cut by a closed connection throws; it never looks like the end of the body.
-- `Do()` adds `Content-Length` to a body the headers do not frame, and `Content-Length: 0` to an empty POST, PUT or PATCH.
+- `TRequest` adds `Content-Length` to a body the headers do not frame, and `Content-Length: 0` to an empty POST, PUT or PATCH.
+- A response reads its body through the client, until the next `Do()` and while the client lives; later reads throw `std::logic_error`. `Do()` reads its request until it completes.
 - Header and trailer blocks over `MaxHeaderBlockSize` (1 MiB) throw.
 - Timeouts: `Any()` of the call and a `Sleep()`. The call that loses is destroyed, and the connection is unusable afterwards.
 - The next `Do()` on the connection may follow once `IsReusable()`: the body was read to its end, and neither side sent `Connection: close`.

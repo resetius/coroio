@@ -1208,14 +1208,14 @@ TFetched Fetch(std::deque<std::string> chunks, size_t readSize = 4096, std::stri
         -> TFuture<void>
     {
         try {
-            co_await client.Do(method, "/", {{"Host", "localhost"}});
-            fetched.Status = client.StatusCode();
-            fetched.Headers = TFields(client.Headers().begin(), client.Headers().end());
+            TResponse response = co_await client.Do(TRequest(method, "/", {{"Host", "localhost"}}));
+            fetched.Status = response.StatusCode();
+            fetched.Headers = TFields(response.Headers().begin(), response.Headers().end());
             std::vector<char> buffer(readSize);
-            while (ssize_t size = co_await client.ReadBodySome(buffer.data(), buffer.size())) {
+            while (ssize_t size = co_await response.ReadBodySome(buffer.data(), buffer.size())) {
                 fetched.Body.append(buffer.data(), size);
             }
-            fetched.Trailers = TFields(client.Trailers().begin(), client.Trailers().end());
+            fetched.Trailers = TFields(response.Trailers().begin(), response.Trailers().end());
         } catch (const std::exception& ex) {
             fetched.Error = ex.what();
         }
@@ -1225,19 +1225,21 @@ TFetched Fetch(std::deque<std::string> chunks, size_t readSize = 4096, std::stri
     return fetched;
 }
 
-// True if the client refuses to read or send after a failed or abandoned operation.
+// True if the client refuses to send, and its response (if any) to read, after a failed or abandoned operation.
 template<typename TClient>
-TFuture<bool> Refuses(TClient& client) {
-    bool readRefused = false;
+TFuture<bool> Refuses(TClient& client, TResponse* response = nullptr) {
+    bool readRefused = !response;
     bool sendRefused = false;
     char buffer[1];
-    try {
-        co_await client.ReadBodySome(buffer, sizeof(buffer));
-    } catch (const std::logic_error&) {
-        readRefused = true;
+    if (response) {
+        try {
+            co_await response->ReadBodySome(buffer, sizeof(buffer));
+        } catch (const std::logic_error&) {
+            readRefused = true;
+        }
     }
     try {
-        co_await client.Do("GET", "/", {{"Host", "localhost"}});
+        co_await client.Do(TRequest("GET", "/", {{"Host", "localhost"}}));
     } catch (const std::logic_error&) {
         sendRefused = true;
     }
@@ -1250,6 +1252,9 @@ TFuture<bool> Refuses(TClient& client) {
 // TLS composes by the socket type: every member compiles over TSslSocket.
 template class NNet::THttpClient<NNet::TSslSocket<NNet::TDefaultPoller::TSocket>>;
 #endif
+// Instantiated in the main file, as GCC warns (-Wsubobject-linkage) when the vtable
+// instantiates the coroutines of the header over a type of the anonymous namespace.
+template class NNet::THttpClient<TChunkedSocket>;
 
 // The request line, the headers and Content-Length; an invalid request is not sent.
 void test_http_client_request() {
@@ -1257,35 +1262,39 @@ void test_http_client_request() {
     std::string written;
     THttpClient<TChunkedSocket> client(TChunkedSocket{{noContent, noContent, noContent, noContent}, &written});
 
-    Now(client.Do("GET", "/path?a=1", {{"Host", "localhost"}}));
+    TResponse response = Now(client.Do(TRequest("GET", "/path?a=1", {{"Host", "localhost"}})));
     EXPECT_EQ(written, "GET /path?a=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    EXPECT_EQ(client.StatusCode(), 204);
-    EXPECT_TRUE(client.BodyConsumed());
+    EXPECT_EQ(response.StatusCode(), 204);
+    EXPECT_TRUE(response.BodyConsumed());
     EXPECT_TRUE(client.IsReusable());
 
     written.clear();
-    Now(client.Do("POST", "/api/run", {{"Host", "localhost"}, {"Accept", "text/event-stream"}}, "SELECT 1"));
+    TRequest request("POST", "/api/run?a=1", {{"Host", "localhost"}, {"Accept", "text/event-stream"}}, "SELECT 1");
+    Now(client.Do(request));
     EXPECT_EQ(written,
-        "POST /api/run HTTP/1.1\r\nAccept: text/event-stream\r\nHost: localhost\r\nContent-Length: 8\r\n\r\nSELECT 1");
+        "POST /api/run?a=1 HTTP/1.1\r\nAccept: text/event-stream\r\nHost: localhost\r\nContent-Length: 8\r\n\r\nSELECT 1");
+    // A built request reads as it is sent
+    EXPECT_EQ(request.Method(), "POST");
+    EXPECT_EQ(request.Uri().Path(), "/api/run");
+    EXPECT_EQ(request.Headers().at("content-length"), "8");
+    EXPECT_TRUE(request.HasBody());
 
     written.clear();
     const std::vector<std::pair<std::string, std::string>> invalid = {
         {"", "/"}, {"GE T", "/"}, {"GET\r\n", "/"}, {"GET", ""}, {"GET", "/a b"}, {"GET", "/\r\nX: y"},
         {"GET", std::string("/\0", 2)}};
     for (const auto& [method, target] : invalid) {
-        EXPECT_THROW(Now(client.Do(method, target, {{"Host", "localhost"}})), std::invalid_argument) << method << target;
+        EXPECT_THROW(TRequest bad(method, target, {{"Host", "localhost"}}), std::invalid_argument) << method << target;
     }
-    EXPECT_THROW(Now(client.Do("GET", "/", {{"Host", "localhost\r\nX: y"}})), std::invalid_argument);
-    EXPECT_TRUE(written.empty());
-    EXPECT_TRUE(client.IsReusable());
+    EXPECT_THROW(TRequest bad("GET", "/", {{"Host", "localhost\r\nX: y"}}), std::invalid_argument);
 
     // The caller's Content-Length is kept
-    Now(client.Do("PUT", "/", {{"Host", "localhost"}, {"Content-Length", "2"}}, "ab"));
+    Now(client.Do(TRequest("PUT", "/", {{"Host", "localhost"}, {"Content-Length", "2"}}, "ab")));
     EXPECT_EQ(written, "PUT / HTTP/1.1\r\nContent-Length: 2\r\nHost: localhost\r\n\r\nab");
 
     // An empty body is framed where content is expected; GET above has no Content-Length
     written.clear();
-    Now(client.Do("POST", "/", {{"Host", "localhost"}}));
+    Now(client.Do(TRequest("POST", "/", {{"Host", "localhost"}})));
     EXPECT_EQ(written, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
 }
 
@@ -1421,14 +1430,32 @@ void test_http_client_direct_read() {
     const std::string head = "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n";
     std::string written;
     THttpClient<TChunkedSocket> client(TChunkedSocket{{head + body}, &written});
-    Now(client.Do("GET", "/", {{"Host", "localhost"}}));
+    TResponse response = Now(client.Do(TRequest("GET", "/", {{"Host", "localhost"}})));
     std::vector<char> buffer(body.size());
     // The rest of the 1 KiB read of the head, then the socket
     const ssize_t readAhead = 1024 - head.size();
-    EXPECT_EQ(Now(client.ReadBodySome(buffer.data(), buffer.size())), readAhead);
-    EXPECT_EQ(Now(client.ReadBodySome(buffer.data(), buffer.size())), static_cast<ssize_t>(body.size()) - readAhead);
-    EXPECT_EQ(Now(client.ReadBodySome(buffer.data(), buffer.size())), 0);
+    EXPECT_EQ(Now(response.ReadBodySome(buffer.data(), buffer.size())), readAhead);
+    EXPECT_EQ(Now(response.ReadBodySome(buffer.data(), buffer.size())), static_cast<ssize_t>(body.size()) - readAhead);
+    EXPECT_EQ(Now(response.ReadBodySome(buffer.data(), buffer.size())), 0);
     EXPECT_TRUE(client.IsReusable());
+}
+
+// A response reads its body through a live client, until the next request.
+void test_http_client_response_lifetime() {
+    const std::string ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    std::string written;
+    char buffer[4];
+    auto client = std::make_unique<THttpClient<TChunkedSocket>>(TChunkedSocket{{ok, ok}, &written});
+    TResponse first = Now(client->Do(TRequest("GET", "/", {{"Host", "localhost"}})));
+    EXPECT_EQ(Now(first.ReadBodySome(buffer, sizeof(buffer))), 2);
+    EXPECT_EQ(Now(first.ReadBodySome(buffer, sizeof(buffer))), 0);
+    TResponse second = Now(client->Do(TRequest("GET", "/", {{"Host", "localhost"}})));
+    EXPECT_THROW(Now(first.ReadBodySome(buffer, sizeof(buffer))), std::logic_error);
+    client.reset();
+    EXPECT_THROW(Now(second.ReadBodySome(buffer, sizeof(buffer))), std::logic_error);
+    // A response to send has no body to read
+    TResponse sent([](const void*, size_t size) -> TFuture<ssize_t> { co_return size; });
+    EXPECT_THROW(Now(sent.ReadBodySome(buffer, sizeof(buffer))), std::logic_error);
 }
 
 // A pending Do() or ReadBodySome() may be destroyed wherever it waits; the connection is then unusable.
@@ -1442,13 +1469,15 @@ void test_http_client_abandon_scripted() {
         }
         // The peer sends `sent` bytes and then nothing
         THttpClient<TChunkedSocket> client(TChunkedSocket{std::move(chunks), &written, true});
+        TRequest request("GET", "/", {{"Host", "localhost"}});
+        std::optional<TResponse> response;
         {
-            auto request = client.Do("GET", "/", {{"Host", "localhost"}});
-            if (request.done()) {
-                request.await_resume();
+            auto pending = client.Do(request);
+            if (pending.done()) {
+                response = pending.await_resume();
                 char buffer[2];
                 while (true) {
-                    auto read = client.ReadBodySome(buffer, sizeof(buffer));
+                    auto read = response->ReadBodySome(buffer, sizeof(buffer));
                     if (!read.done()) {
                         break;
                     }
@@ -1456,7 +1485,7 @@ void test_http_client_abandon_scripted() {
                 }
             }
         }
-        EXPECT_TRUE(Now(Refuses(client))) << sent;
+        EXPECT_TRUE(Now(Refuses(client, response ? &*response : nullptr))) << sent;
     }
 }
 
@@ -1621,14 +1650,14 @@ void test_http_client_server() {
             if (close) {
                 headers["Connection"] = "close";
             }
-            co_await client->Do(method, target, headers, body);
+            TResponse response = co_await client->Do(TRequest(method, target, headers, body));
             TResult result;
-            result.Status = client->StatusCode();
+            result.Status = response.StatusCode();
             std::vector<char> buffer(readSize);
-            while (ssize_t size = co_await client->ReadBodySome(buffer.data(), buffer.size())) {
+            while (ssize_t size = co_await response.ReadBodySome(buffer.data(), buffer.size())) {
                 result.Body.append(buffer.data(), size);
             }
-            result.Trailers = TFields(client->Trailers().begin(), client->Trailers().end());
+            result.Trailers = TFields(response.Trailers().begin(), response.Trailers().end());
             result.Reusable = client->IsReusable();
             results.push_back(std::move(result));
         };
@@ -1639,7 +1668,7 @@ void test_http_client_server() {
         co_await exchange("GET", "/large", 1000);
         co_await exchange("GET", "/close", 16);
         try {
-            co_await client->Do("GET", "/length", {{"Host", "localhost"}});
+            co_await client->Do(TRequest("GET", "/length", {{"Host", "localhost"}}));
         } catch (const std::logic_error&) {
             refused = true;
         }
@@ -1678,10 +1707,10 @@ void test_http_client_endless() {
         TSocket socket(poller, address.Domain());
         co_await socket.Connect(address);
         THttpClient<TSocket> client(std::move(socket));
-        co_await client.Do("GET", "/endless", {{"Host", "localhost"}});
+        TResponse response = co_await client.Do(TRequest("GET", "/endless", {{"Host", "localhost"}}));
         char buffer[64];
         while (received.find("event 9\n") == std::string::npos) {
-            ssize_t size = co_await client.ReadBodySome(buffer, sizeof(buffer));
+            ssize_t size = co_await response.ReadBodySome(buffer, sizeof(buffer));
             if (size == 0) {
                 break;
             }
@@ -1715,16 +1744,16 @@ void test_http_client_cut() {
         TSocket socket(poller, address.Domain());
         co_await socket.Connect(address);
         THttpClient<TSocket> client(std::move(socket));
-        co_await client.Do("GET", "/cut", {{"Host", "localhost"}});
+        TResponse response = co_await client.Do(TRequest("GET", "/cut", {{"Host", "localhost"}}));
         char buffer[64];
         try {
-            while (ssize_t size = co_await client.ReadBodySome(buffer, sizeof(buffer))) {
+            while (ssize_t size = co_await response.ReadBodySome(buffer, sizeof(buffer))) {
                 body.append(buffer, size);
             }
         } catch (const std::runtime_error& ex) {
             error = ex.what();
         }
-        refused = co_await Refuses(client);
+        refused = co_await Refuses(client, &response);
     }(loop.Poller(), address, body, error, refused);
     Complete(loop, task);
 
@@ -1758,31 +1787,32 @@ void test_http_client_abandon() {
         };
         // Waits for the head
         auto silentClient = co_await connect();
-        silent.Completed = co_await BeatsTimer(poller, silentClient->Do("GET", "/silent", {{"Host", "localhost"}}));
+        silent.Completed = co_await BeatsTimer(poller,
+            silentClient->Do(TRequest("GET", "/silent", {{"Host", "localhost"}})).Ignore());
         // Waits to write a body the server does not read, or for the head
         auto uploadClient = co_await connect();
         upload.Completed = co_await BeatsTimer(poller,
-            uploadClient->Do("POST", "/silent", {{"Host", "localhost"}}, std::string(16 << 20, 'u')));
+            uploadClient->Do(TRequest("POST", "/silent", {{"Host", "localhost"}}, std::string(16 << 20, 'u'))).Ignore());
         // Waits for the next chunk
         auto stallClient = co_await connect();
-        co_await stallClient->Do("GET", "/stall", {{"Host", "localhost"}});
+        TResponse stallResponse = co_await stallClient->Do(TRequest("GET", "/stall", {{"Host", "localhost"}}));
         char buffer[64];
         std::string first;
         while (first.size() < 5) {
-            ssize_t size = co_await stallClient->ReadBodySome(buffer, sizeof(buffer));
+            ssize_t size = co_await stallResponse.ReadBodySome(buffer, sizeof(buffer));
             if (size == 0) {
                 break;
             }
             first.append(buffer, size);
         }
-        stall.Completed = co_await BeatsTimer(poller, stallClient->ReadBodySome(buffer, sizeof(buffer)).Ignore());
+        stall.Completed = co_await BeatsTimer(poller, stallResponse.ReadBodySome(buffer, sizeof(buffer)).Ignore());
 
         // The answers come to sockets whose reads were destroyed
         router.Release = true;
         co_await poller.Sleep(std::chrono::milliseconds(50));
         silent.Refused = co_await Refuses(*silentClient);
         upload.Refused = co_await Refuses(*uploadClient);
-        stall.Refused = co_await Refuses(*stallClient);
+        stall.Refused = co_await Refuses(*stallClient, &stallResponse);
     }(loop.Poller(), address, router, silent, upload, stall);
     Complete(loop, task);
 
@@ -1847,6 +1877,7 @@ int main(int argc, char** argv) {
     ADD_TEST(unit_test, test_http_client_body_cut);
     ADD_TEST(unit_test, test_http_client_header_limit);
     ADD_TEST(unit_test, test_http_client_direct_read);
+    ADD_TEST(unit_test, test_http_client_response_lifetime);
     ADD_TEST(unit_test, test_http_client_abandon_scripted);
     poller_test(test_http_client_server);
     poller_test(test_http_client_endless);

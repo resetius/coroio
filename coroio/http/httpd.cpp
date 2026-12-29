@@ -78,12 +78,14 @@ size_t ParseSize(std::string_view text, int base, const char* what) {
     return value;
 }
 
-// Header or trailer field lines, each ending with CRLF; for duplicates the last value wins.
-void ParseFields(std::string_view lines, THeaders& fields) {
+// Header or trailer field lines, each ending with CRLF, up to an empty line; for duplicates
+// the last value wins. THeaders views `lines`, TResponseHeaders copies them.
+template<typename TFields>
+void ParseFields(std::string_view lines, TFields& fields) {
     size_t pos = 0;
     while (pos < lines.size()) {
         size_t lineEnd = lines.find("\r\n", pos);
-        if (lineEnd == std::string_view::npos) {
+        if (lineEnd == std::string_view::npos || lineEnd == pos) {
             break;
         }
         std::string_view line = lines.substr(pos, lineEnd - pos);
@@ -95,7 +97,7 @@ void ParseFields(std::string_view lines, THeaders& fields) {
             while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
                 value.remove_prefix(1);
             }
-            fields[name] = value;
+            fields.insert_or_assign(typename TFields::key_type(name), typename TFields::mapped_type(value));
         }
         pos = lineEnd + 2;
     }
@@ -126,10 +128,11 @@ struct TRequestSource {
 
 namespace NDetail {
 
-void TBodyReader::Start(const THeaders& headers, bool untilClose) {
+template<typename TFields>
+void TBodyReader::Start(const TFields& headers, bool untilClose) {
     Mode_ = untilClose ? EMode::UntilClose : EMode::Length;
     Left_ = 0;
-    TrailerBlock_.clear();
+    TrailerSize_ = 0;
     Trailers_.clear();
     auto contentLength = headers.find("Content-Length");
     if (contentLength != headers.end()) {
@@ -142,6 +145,9 @@ void TBodyReader::Start(const THeaders& headers, bool untilClose) {
     }
     Consumed_ = Mode_ == EMode::Length && Left_ == 0;
 }
+
+template void TBodyReader::Start(const THeaders&, bool);
+template void TBodyReader::Start(const TResponseHeaders&, bool);
 
 void TBodyReader::StartChunk(std::string_view line) {
     // The line includes its CRLF
@@ -157,14 +163,14 @@ bool TBodyReader::AddTrailer(std::string_view line) {
         throw std::runtime_error("Invalid chunked encoding");
     }
     if (line.size() == 2) {
-        ParseFields(TrailerBlock_, Trailers_);
         Consumed_ = true;
         return false;
     }
-    if (TrailerBlock_.size() + line.size() > MaxHeaderBlockSize) {
+    TrailerSize_ += line.size();
+    if (TrailerSize_ > MaxHeaderBlockSize) {
         throw std::runtime_error("Trailers exceed " + std::to_string(MaxHeaderBlockSize) + " bytes");
     }
-    TrailerBlock_.append(line);
+    ParseFields(line, Trailers_);
     return true;
 }
 
@@ -172,68 +178,29 @@ void TBodyReader::ThrowCut() {
     throw std::runtime_error("Connection closed before the end of the body");
 }
 
-std::string THttpClientBase::StartRequest(std::string_view method, std::string_view target,
-    const TResponseHeaders& headers, std::string_view body)
-{
+std::string_view THttpClientBase::StartRequest(const TRequest& request) {
     if (!IsReusable()) {
         throw std::logic_error("THttpClient: the connection cannot take a request");
     }
-    // RFC 9112, section 3: the method is a token, SP and control characters would split the request line
-    if (method.empty() || !std::all_of(method.begin(), method.end(), IsTokenChar)) {
-        throw std::invalid_argument("invalid HTTP method: '" + std::string(method) + "'");
-    }
-    if (target.empty() || std::any_of(target.begin(), target.end(), [](char c) {
-        return static_cast<unsigned char>(c) <= ' ' || c == '\x7f';
-    })) {
-        throw std::invalid_argument("invalid HTTP request target: '" + std::string(target) + "'");
-    }
-    std::string request = std::string(method) + " " + std::string(target) + " HTTP/1.1\r\n";
-    AppendFields(request, headers);
-    if (AddsContentLength(headers, body.size(), method == "POST" || method == "PUT" || method == "PATCH")) {
-        request += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-    }
-    request += "\r\n";
-    request.append(body);
-    HeadRequest_ = method == "HEAD";
-    KeepAlive_ = !FieldIs(headers, "Connection", "close");
+    HeadRequest_ = request.Method() == "HEAD";
+    KeepAlive_ = !request.RequireConnectionClose();
     Ready_ = false;
-    return request;
+    Exchange_.reset();
+    return request.Header_;
 }
 
-bool THttpClientBase::TakeHead(std::string&& head) {
-    // RFC 9112, section 4: HTTP/1.x SP 3DIGIT [SP reason-phrase]
-    std::string_view statusLine(head.data(), head.find("\r\n"));
-    unsigned status = 0;
-    bool valid = statusLine.size() >= 12 && statusLine.starts_with("HTTP/1.")
-        && statusLine[7] >= '0' && statusLine[7] <= '9' && statusLine[8] == ' '
-        && (statusLine.size() == 12 || statusLine[12] == ' ');
-    if (valid) {
-        auto [ptr, ec] = std::from_chars(statusLine.data() + 9, statusLine.data() + 12, status);
-        valid = ec == std::errc() && ptr == statusLine.data() + 12 && status >= 100;
+std::optional<TResponse> THttpClientBase::TakeHead(std::string_view head) {
+    TResponse response(head, HeadRequest_);
+    // 101 is final: it switches the connection to another protocol
+    if (response.StatusCode() < 200 && response.StatusCode() != 101) {
+        return std::nullopt;
     }
-    if (!valid) {
-        throw std::runtime_error("Invalid HTTP status line: '" + std::string(statusLine) + "'");
-    }
-    if (status < 200 && status != 101) {
-        return false;
-    }
-    const bool http10 = statusLine[7] == '0';
-    const size_t fieldsStart = statusLine.size() + 2;
-    StatusCode_ = status;
-    Headers_.clear();
-    Head_ = std::move(head);
-    ParseFields(std::string_view(Head_).substr(fieldsStart), Headers_);
-    // RFC 9112, section 6.3: these responses have no body, whatever their headers say
-    if (HeadRequest_ || status < 200 || status == 204 || status == 304) {
-        Body_.Start({}, false);
-    } else {
-        Body_.Start(Headers_, true);
-    }
-    // 101 switches the connection to another protocol
-    KeepAlive_ = KeepAlive_ && !http10 && status != 101 && !FieldIs(Headers_, "Connection", "close")
-        && !Body_.UntilClose();
+    KeepAlive_ = KeepAlive_ && !response.IsClosed();
+    BodyDone_ = response.BodyConsumed();
+    Exchange_ = std::make_shared<THttpClientBase*>(this);
+    response.Client_ = Exchange_;
     Ready_ = true;
-    return true;
+    return response;
 }
 
 void THttpClientBase::StartBodyRead() {
@@ -241,6 +208,11 @@ void THttpClientBase::StartBodyRead() {
         throw std::logic_error("THttpClient: the connection is busy, or failed");
     }
     Ready_ = false;
+}
+
+void THttpClientBase::FinishBodyRead(const TBodyReader& body) {
+    BodyDone_ = body.Consumed();
+    Ready_ = true;
 }
 
 } // namespace NDetail
@@ -314,6 +286,30 @@ TRequest::TRequest(std::string&& header,
     ParseHeaders();
 }
 
+TRequest::TRequest(std::string_view method, std::string_view target,
+    const TResponseHeaders& headers, std::string_view body)
+{
+    // RFC 9112, section 3: the method is a token, SP and control characters would split the request line
+    if (method.empty() || !std::all_of(method.begin(), method.end(), IsTokenChar)) {
+        throw std::invalid_argument("invalid HTTP method: '" + std::string(method) + "'");
+    }
+    if (target.empty() || std::any_of(target.begin(), target.end(), [](char c) {
+        return static_cast<unsigned char>(c) <= ' ' || c == '\x7f';
+    })) {
+        throw std::invalid_argument("invalid HTTP request target: '" + std::string(target) + "'");
+    }
+    Header_ = std::string(method) + " " + std::string(target) + " HTTP/1.1\r\n";
+    AppendFields(Header_, headers);
+    if (AddsContentLength(headers, body.size(), method == "POST" || method == "PUT" || method == "PATCH")) {
+        Header_ += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    }
+    Header_ += "\r\n";
+    // One write sends both; the fields end at the empty line
+    Header_.append(body);
+    ParseRequestLine();
+    ParseHeaders();
+}
+
 void TRequest::ParseRequestLine() {
     size_t lineEnd = Header_.find("\r\n");
     if (lineEnd == std::string::npos) {
@@ -352,7 +348,7 @@ const THeaders& TRequest::Headers() const {
     return Headers_;
 }
 
-const THeaders& TRequest::Trailers() const {
+const TResponseHeaders& TRequest::Trailers() const {
     return Body_.Trailers();
 }
 
@@ -403,6 +399,40 @@ TFuture<std::string> TRequest::ReadBodyFull() {
 TFuture<ssize_t> TRequest::ReadBodySome(char* buffer, size_t size) {
     TRequestSource source{BodyReader_, ChunkHeaderReader_};
     co_return co_await Body_.ReadSome(source, buffer, size);
+}
+
+TResponse::TResponse(std::string_view head, bool headRequest) {
+    // RFC 9112, section 4: HTTP/1.x SP 3DIGIT [SP reason-phrase]
+    std::string_view statusLine = head.substr(0, head.find("\r\n"));
+    unsigned status = 0;
+    bool valid = statusLine.size() >= 12 && statusLine.starts_with("HTTP/1.")
+        && statusLine[7] >= '0' && statusLine[7] <= '9' && statusLine[8] == ' '
+        && (statusLine.size() == 12 || statusLine[12] == ' ');
+    if (valid) {
+        auto [ptr, ec] = std::from_chars(statusLine.data() + 9, statusLine.data() + 12, status);
+        valid = ec == std::errc() && ptr == statusLine.data() + 12 && status >= 100;
+    }
+    if (!valid) {
+        throw std::runtime_error("Invalid HTTP status line: '" + std::string(statusLine) + "'");
+    }
+    StatusCode_ = status;
+    ParseFields(head.substr(statusLine.size() + 2), Headers_);
+    // RFC 9112, section 6.3: these responses have no body, whatever their headers say
+    if (headRequest || status < 200 || status == 204 || status == 304) {
+        Body_.Start(TResponseHeaders{}, false);
+    } else {
+        Body_.Start(Headers_, true);
+    }
+    IsClosed_ = statusLine[7] == '0' || status == 101 || FieldIs(Headers_, "Connection", "close")
+        || Body_.UntilClose();
+}
+
+TFuture<ssize_t> TResponse::ReadBodySome(char* buffer, size_t size) {
+    auto client = Client_.lock();
+    if (!client) {
+        throw std::logic_error("TResponse: no body to read: not received, or its client is gone or sent again");
+    }
+    co_return co_await (*client)->ReadBody(Body_, buffer, size);
 }
 
 void TResponse::SetStatus(int statusCode) {
