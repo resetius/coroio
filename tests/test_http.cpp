@@ -1255,7 +1255,7 @@ template class NNet::THttpClient<NNet::TSslSocket<NNet::TDefaultPoller::TSocket>
 void test_http_client_request() {
     const std::string noContent = "HTTP/1.1 204 No Content\r\n\r\n";
     std::string written;
-    THttpClient<TChunkedSocket> client(TChunkedSocket{{noContent, noContent, noContent}, &written});
+    THttpClient<TChunkedSocket> client(TChunkedSocket{{noContent, noContent, noContent, noContent}, &written});
 
     Now(client.Do("GET", "/path?a=1", {{"Host", "localhost"}}));
     EXPECT_EQ(written, "GET /path?a=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -1282,6 +1282,11 @@ void test_http_client_request() {
     // The caller's Content-Length is kept
     Now(client.Do("PUT", "/", {{"Host", "localhost"}, {"Content-Length", "2"}}, "ab"));
     EXPECT_EQ(written, "PUT / HTTP/1.1\r\nContent-Length: 2\r\nHost: localhost\r\n\r\nab");
+
+    // An empty body is framed where content is expected; GET above has no Content-Length
+    written.clear();
+    Now(client.Do("POST", "/", {{"Host", "localhost"}}));
+    EXPECT_EQ(written, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
 }
 
 // The status line, the framing of the body, and when the connection takes another request.

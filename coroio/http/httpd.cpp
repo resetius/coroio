@@ -59,6 +59,13 @@ void AppendFields(std::string& out, const TResponseHeaders& fields) {
     }
 }
 
+// A body the caller did not frame gets Content-Length; an empty one only where content
+// is expected, so it is not mistaken for a missing body (RFC 9110, section 8.6).
+bool AddsContentLength(const TResponseHeaders& fields, size_t bodySize, bool contentExpected) {
+    return (bodySize > 0 || contentExpected)
+        && !fields.contains("Content-Length") && !fields.contains("Transfer-Encoding");
+}
+
 // Parses the whole field as a number; trailing SP/HTAB (OWS) is allowed.
 size_t ParseSize(std::string_view text, int base, const char* what) {
     size_t end = text.find_last_not_of(" \t");
@@ -182,7 +189,7 @@ std::string THttpClientBase::StartRequest(std::string_view method, std::string_v
     }
     std::string request = std::string(method) + " " + std::string(target) + " HTTP/1.1\r\n";
     AppendFields(request, headers);
-    if (!body.empty() && !headers.contains("Content-Length") && !headers.contains("Transfer-Encoding")) {
+    if (AddsContentLength(headers, body.size(), method == "POST" || method == "PUT" || method == "PATCH")) {
         request += "Content-Length: " + std::to_string(body.size()) + "\r\n";
     }
     request += "\r\n";
@@ -485,7 +492,8 @@ TFuture<void> TResponse::WriteLastChunk(const TResponseHeaders& trailers) {
 
 TFuture<void> TResponse::WriteBodyFull(const std::string& data) {
     if (!HeadersSent_) {
-        if (Headers_.find("Content-Length") == Headers_.end() && Headers_.find("Transfer-Encoding") == Headers_.end()) {
+        // An empty response needs "Content-Length: 0" too, else its body lasts until close
+        if (AddsContentLength(Headers_, data.size(), true)) {
             Headers_["Content-Length"] = std::to_string(data.size());
         }
         co_await SendHeaders();

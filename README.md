@@ -280,6 +280,7 @@ while (ssize_t n = co_await client.ReadBodySome(buf, sizeof(buf))) {   // 0 at t
 const THeaders& trailers = client.Trailers();          // of a chunked body
 ```
 - A Content-Length or chunked body cut by a closed connection throws; it never looks like the end of the body.
+- `Do()` adds `Content-Length` to a body the headers do not frame, and `Content-Length: 0` to an empty POST, PUT or PATCH.
 - Header and trailer blocks over `MaxHeaderBlockSize` (1 MiB) throw.
 - Timeouts: `Any()` of the call and a `Sleep()`. The call that loses is destroyed, and the connection is unusable afterwards.
 - The next `Do()` on the connection may follow once `IsReusable()`: the body was read to its end, and neither side sent `Connection: close`.

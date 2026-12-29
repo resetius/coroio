@@ -645,8 +645,9 @@ public:
     /**
      * @brief Sends a request and reads the status line and headers of its response.
      *
-     * Adds `Content-Length` for a non-empty `body` unless `headers` has
-     * `Content-Length` or `Transfer-Encoding`. HTTP/1.1 needs a `Host` header.
+     * Adds `Content-Length` for a non-empty `body`, and `Content-Length: 0` for
+     * an empty one of POST, PUT and PATCH, unless `headers` has `Content-Length`
+     * or `Transfer-Encoding`. HTTP/1.1 needs a `Host` header.
      * The arguments are not used after the first suspension, so they may be temporaries.
      *
      * @throws std::logic_error if `IsReusable()` is false.
