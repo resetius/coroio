@@ -180,6 +180,32 @@ bool ReportSocketError(const std::system_error& ex, const std::string& where) {
     }
 }
 
+// Suspends until the coroutine is resumed or the deadline passes; true at the deadline.
+// A coroutine destroyed while it waits removes its timer.
+struct TSuspendUntil {
+    ~TSuspendUntil() {
+        if (Poller) {
+            Poller->RemoveTimer(TimerId, Deadline);
+        }
+    }
+
+    bool await_ready() {
+        return false;
+    }
+
+    void await_suspend(std::coroutine_handle<> h) {
+        TimerId = Poller->AddTimer(Deadline, h);
+    }
+
+    bool await_resume() {
+        return std::exchange(Poller, nullptr)->RemoveTimer(TimerId, Deadline);
+    }
+
+    TPollerBase* Poller;
+    TTime Deadline;
+    unsigned TimerId = 0;
+};
+
 } // namespace
 
 TResolvConf::TResolvConf(const std::string& fn)
@@ -240,26 +266,12 @@ TFuture<void> TResolver::SenderTask() {
     co_return;
 }
 
-TFuture<void> TResolver::TimeoutsTask(std::function<TFuture<void>(TTime until)> timeout) {
-    while (true) {
-        TTime now = TClock::now();
-        while (!TimeoutsQueue.empty() && TimeoutsQueue.front().first <= now) {
-            auto req = std::move(TimeoutsQueue.front().second);
-            co_await TSuspendedCall{[&](const bool& alive) {
-                ResumeWaiters({.Exception = std::make_exception_ptr(std::runtime_error("Timeout"))}, req, alive);
-            }};
-            TimeoutsQueue.pop();
-        }
-        co_await timeout(now + std::chrono::milliseconds(100));
-    }
-}
-
 // Called from a suspended task: a waiter may destroy the waiters after it, or the resolver and its tasks
 void TResolver::ResumeWaiters(TResolveResult&& result, const TResolveRequest& req, const bool& alive) {
     auto maybeWaiting = WaitingAddrs.find(req);
     if (maybeWaiting != WaitingAddrs.end()) {
         Results[req] = std::move(result);
-        auto handles = std::move(maybeWaiting->second);
+        auto handles = std::move(maybeWaiting->second.Handles);
         WaitingAddrs.erase(maybeWaiting);
         for (auto it = handles.begin(); alive && it != handles.end(); ++it) {
             if (auto h = it->lock()) {
@@ -314,7 +326,7 @@ void TResolver::ResumeSender() {
     }
 }
 
-TFuture<std::vector<TAddress>> TResolver::Resolve(const std::string& hostname, EDNSType type) {
+TFuture<std::vector<TAddress>> TResolver::Resolve(const std::string& hostname, EDNSType type, TTime deadline) {
     auto handle = std::make_shared<std::coroutine_handle<>>(co_await Self());
     if (type == EDNSType::DEFAULT) {
         type = DefaultType;
@@ -322,14 +334,21 @@ TFuture<std::vector<TAddress>> TResolver::Resolve(const std::string& hostname, E
 
     TResolveRequest req = {.Name = hostname, .Type = type};
 
-    if (!WaitingAddrs.contains(req)) {
+    const auto now = TClock::now();
+    const auto limit = now + std::chrono::seconds(2);
+    auto& waiting = WaitingAddrs[req];
+    std::erase_if(waiting.Handles, [](const auto& h) { return h.expired(); });
+    // A query that nobody waits for or that is 2 s old may be lost: send a new one
+    if (waiting.Handles.empty() || waiting.QueryDeadline <= now) {
+        waiting.QueryDeadline = limit;
         Results[req].Retries = 5;
         AddResolveQueue.emplace(req);
-        TimeoutsQueue.emplace(std::make_pair(TClock::now() + std::chrono::milliseconds(2000), req));
     }
-    WaitingAddrs[req].emplace_back(handle);
+    waiting.Handles.emplace_back(handle);
     ResumeSender();
-    co_await std::suspend_always{};
+    if (co_await TSuspendUntil{Poller, std::min(deadline, limit)}) {
+        throw std::system_error(std::make_error_code(std::errc::timed_out));
+    }
     auto& result = Results[req];
     if (result.Exception) {
         std::rethrow_exception(result.Exception);

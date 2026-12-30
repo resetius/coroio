@@ -96,7 +96,7 @@ private:
  * caches results. Multiple concurrent `Resolve()` calls for the same hostname
  * share a single in-flight query — only one UDP packet is sent.
  *
- * Owns three background coroutines (sender, receiver, timeouts) that run for
+ * Owns two background coroutines (sender, receiver) that run for
  * the lifetime of the resolver. Construct once and reuse from multiple
  * coroutines concurrently.
  *
@@ -161,25 +161,28 @@ public:
      * @param hostname Hostname to resolve (e.g. `"example.com"`).
      * @param type     Record type; `EDNSType::DEFAULT` uses the type passed to
      *                 the constructor (typically `EDNSType::A`).
+     * @param deadline (Optional) Timeout deadline; defaults to TTime::max(). The lookup
+     *                 gives up 2 s after the call at the latest.
      * @return Awaitable resolving to a `std::vector<TAddress>`.
+     * @throws std::system_error with std::errc::timed_out if the deadline or the 2 s pass first.
+     *         Only this call gives up: a query it shares goes on for the other calls.
      */
-    TFuture<std::vector<TAddress>> Resolve(const std::string& hostname, EDNSType type = EDNSType::DEFAULT);
+    TFuture<std::vector<TAddress>> Resolve(const std::string& hostname, EDNSType type = EDNSType::DEFAULT, TTime deadline = TTime::max());
 
 private:
     TFuture<void> SenderTask();
     TFuture<void> ReceiverTask();
-    TFuture<void> TimeoutsTask(std::function<TFuture<void>(TTime until)> timeout);
 
     void ResumeSender();
 
     TFuture<void> Sender;
     TFuture<void> Receiver;
-    TFuture<void> Timeouts;
     std::coroutine_handle<> SenderSuspended;
 
     TAddress DnsAddr;
     TTypelessSocket Socket;
     EDNSType DefaultType;
+    TPollerBase* Poller;
 
     struct TResolveRequest {
         std::string Name;
@@ -206,7 +209,6 @@ private:
     };
 
     std::queue<TResolveRequest> AddResolveQueue;
-    std::queue<std::pair<TTime, TResolveRequest>> TimeoutsQueue;
 
     struct TResolveResult {
         std::vector<TAddress> Addresses = {};
@@ -214,11 +216,16 @@ private:
         int Retries = 0;
     };
 
+    struct TWaiting {
+        TTime QueryDeadline; // the query in flight is taken for lost then
+        // Expire with the frames of the waiters, which may be destroyed while they wait
+        std::vector<std::weak_ptr<std::coroutine_handle<>>> Handles;
+    };
+
     void ResumeWaiters(TResolveResult&& result, const TResolveRequest& req, const bool& alive);
 
     std::unordered_map<TResolveRequest, TResolveResult, TResolveRequestHash> Results;
-    // Expire with the frames of the waiters, which may be destroyed while they wait
-    std::unordered_map<TResolveRequest, std::vector<std::weak_ptr<std::coroutine_handle<>>>, TResolveRequestHash> WaitingAddrs;
+    std::unordered_map<TResolveRequest, TWaiting, TResolveRequestHash> WaitingAddrs;
     std::unordered_map<uint64_t, TResolveRequest> Inflight;
 
     uint16_t Xid = 1;
@@ -239,13 +246,11 @@ TResolver::TResolver(TAddress dnsAddr, TPoller& poller, EDNSType defaultType)
     : DnsAddr(std::move(dnsAddr))
     , Socket(typename TPoller::TSocket(poller, DnsAddr.Domain(), SOCK_DGRAM))
     , DefaultType(defaultType)
+    , Poller(&poller)
 {
     // Start tasks after fields initialization
     Sender = SenderTask();
     Receiver = ReceiverTask();
-    Timeouts = TimeoutsTask([&poller](TTime until) -> TFuture<void> {
-        co_await poller.Sleep(until);
-    });
 }
 
 /**
@@ -270,15 +275,15 @@ public:
      * @brief Resolves the host to a `TAddress` using the given resolver.
      *
      * Skips DNS if `host` is already a literal IP. Throws `std::runtime_error`
-     * if DNS returns no addresses.
+     * if DNS returns no addresses. `deadline` bounds the lookup as in `TResolver::Resolve()`.
      */
-    TFuture<TAddress> Resolve(TResolver& resolver) {
+    TFuture<TAddress> Resolve(TResolver& resolver, TTime deadline = TTime::max()) {
         char buf[16];
         if (inet_pton(AF_INET, Host.c_str(), buf) == 1 || inet_pton(AF_INET6, Host.c_str(), buf)) {
             co_return TAddress{Host, Port};
         }
 
-        auto addresses = co_await resolver.Resolve(Host);
+        auto addresses = co_await resolver.Resolve(Host, EDNSType::DEFAULT, deadline);
         if (addresses.empty()) {
             throw std::runtime_error("Empty address");
         }
