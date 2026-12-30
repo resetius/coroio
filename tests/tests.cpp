@@ -3326,7 +3326,7 @@ void test_poll_signal() {
         pthread_kill(self, SIGUSR1);
     });
     auto start = std::chrono::steady_clock::now();
-    ASSERT_NO_THROW(loop.Poller().Poll()); // must not throw
+    EXPECT_NO_THROW(loop.Poller().Poll()); // must not throw; non-fatal so the join below runs
     t.join();
     sigaction(SIGUSR1, &old, nullptr);
     ASSERT_TRUE(std::chrono::steady_clock::now() - start < std::chrono::seconds(4));
