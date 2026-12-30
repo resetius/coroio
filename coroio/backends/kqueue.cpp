@@ -105,6 +105,9 @@ void TKqueue::Poll()
                 OutEvents_.data(), OutEvents_.size(),
                 &ts)) < 0)
     {
+        if (errno == EINTR) {
+            return;
+        }
         throw std::system_error(errno, std::generic_category(), "kevent");
     }
     for (int i = 0; i < nfds; i++) {
