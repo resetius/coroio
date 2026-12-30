@@ -1807,23 +1807,6 @@ void test_uring_create() {
     TUring uring(256);
 }
 
-void test_uring_wait_signal() {
-    struct sigaction sa = {}, old;
-    sa.sa_handler = [](int) {};
-    sigaction(SIGUSR1, &sa, &old); // no SA_RESTART: the wait is interrupted
-    TUring uring(256);
-    pthread_t self = pthread_self();
-    std::thread t([self] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        pthread_kill(self, SIGUSR1);
-    });
-    auto start = std::chrono::steady_clock::now();
-    ASSERT_EQ(uring.Wait({5, 0}), 0); // must not throw
-    t.join();
-    sigaction(SIGUSR1, &old, nullptr);
-    ASSERT_TRUE(std::chrono::steady_clock::now() - start < std::chrono::seconds(4));
-}
-
 void test_uring_write() {
     TUring uring(256);
     char buf[1] = {'e'};
@@ -3329,6 +3312,28 @@ void test_notifier_factory() {
     ASSERT_NO_FATAL_FAILURE(Complete(loop, last));
 }
 
+#ifndef _WIN32
+template<typename TPoller>
+void test_poll_signal() {
+    struct sigaction sa = {}, old;
+    sa.sa_handler = [](int) {};
+    sigaction(SIGUSR1, &sa, &old); // no SA_RESTART: the wait is interrupted
+    TLoop<TPoller> loop;
+    loop.Poller().SetMaxDuration(std::chrono::seconds(5));
+    pthread_t self = pthread_self();
+    std::thread t([self] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        pthread_kill(self, SIGUSR1);
+    });
+    auto start = std::chrono::steady_clock::now();
+    ASSERT_NO_THROW(loop.Poller().Poll()); // must not throw
+    t.join();
+    sigaction(SIGUSR1, &old, nullptr);
+    ASSERT_TRUE(std::chrono::steady_clock::now() - start < std::chrono::seconds(4));
+}
+
+#endif
+
 template<typename TPoller>
 void test_notifier_wait_signal() {
     TLoop<TPoller> loop;
@@ -4608,6 +4613,7 @@ int main(int argc, char* argv[]) {
 
 #ifndef _WIN32
     ADD_TEST(my_unit_poller, test_notifier_factory);
+    ADD_TEST(my_unit_poller, test_poll_signal);
     ADD_TEST(my_unit_poller, test_notifier_wait_signal);
     ADD_TEST(my_unit_poller, test_notifier_notify_before_wait);
     ADD_TEST(my_unit_poller, test_notifier_coalesces);
@@ -4743,7 +4749,6 @@ int main(int argc, char* argv[]) {
 #ifdef HAVE_URING
     ADD_TEST(my_unit_test, test_monitor_unsupported, TUring);
     ADD_TEST(unit_test, test_uring_create);
-    ADD_TEST(unit_test, test_uring_wait_signal);
     ADD_TEST(unit_test, test_uring_write);
     ADD_TEST(unit_test, test_uring_read);
     ADD_TEST(unit_test, test_uring_read_more_than_write);

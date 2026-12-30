@@ -71,6 +71,9 @@ void TSelect::Poll() {
 #else
     if (pselect(InEvents_.size(), ReadFds(), WriteFds(), nullptr, &ts, nullptr) < 0) {
 #endif
+        if (errno == EINTR) {
+            return;
+        }
         throw std::system_error(errno, std::generic_category(), "select");
     }
 

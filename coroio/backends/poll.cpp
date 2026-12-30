@@ -118,6 +118,9 @@ void TPoll::Poll()
 
     Reset();
     if (ppoll(Fds_.data(), Fds_.size(), &ts, nullptr) < 0) {
+        if (errno == EINTR) {
+            return;
+        }
         throw std::system_error(errno, std::generic_category(), "poll");
     }
 
