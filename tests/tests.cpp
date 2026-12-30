@@ -1151,8 +1151,8 @@ public:
         return Port_;
     }
 
-    // Answers the queries that have arrived
-    void Serve() {
+    // Answers the queries that have arrived, or drops them
+    void Serve(bool reply = true) {
         // The question as asked, flagged as a response without error, and one A record for its name
         const unsigned char answer[] = {0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 1, 2, 3};
         char buf[512];
@@ -1164,7 +1164,9 @@ public:
             buf[3] = static_cast<char>(0x80);
             buf[7] = 1;
             std::memcpy(buf + size, answer, sizeof(answer));
-            sendto(Fd_, buf, size + sizeof(answer), 0, reinterpret_cast<sockaddr*>(&from), fromLen);
+            if (reply) {
+                sendto(Fd_, buf, size + sizeof(answer), 0, reinterpret_cast<sockaddr*>(&from), fromLen);
+            }
             fromLen = sizeof(from);
         }
     }
@@ -1205,9 +1207,10 @@ void test_resolver_survives_refused_query() {
     while (!firstQuery.done() || !secondQuery.done() || !thirdQuery.done()) {
         loop.Step();
     }
-    ASSERT_EQ(first, "Timeout");
-    ASSERT_EQ(second, "Timeout");
-    ASSERT_EQ(third, "Timeout");
+    const auto timedOut = std::make_error_code(std::errc::timed_out).message();
+    ASSERT_EQ(first, timedOut);
+    ASSERT_EQ(second, timedOut);
+    ASSERT_EQ(third, timedOut);
 
     TFakeNameserver nameserver(port);
     std::string answered;
@@ -1219,9 +1222,9 @@ void test_resolver_survives_refused_query() {
     ASSERT_EQ(answered, "10.1.2.3:0");
 }
 
-// The receiver resumes the waiters of an answered lookup, the timeouts task those of a timed out one.
+// The receiver resumes the waiters of an answered lookup, their timers those of a timed out one.
 // A waiter destroyed before (#227) or by an earlier waiter is not resumed, nor is one after a waiter
-// that destroys the resolver and these tasks with it (ASan sees the freed frames)
+// that destroys the resolver and its tasks with it, until its own timer ends it (ASan sees the freed frames)
 template<typename TPoller>
 void test_resolver_destroyed_by_waiter() {
     TLoop<TPoller> loop;
@@ -1256,8 +1259,102 @@ void test_resolver_destroyed_by_waiter() {
         }
         ASSERT_TRUE(killer.done());
         ASSERT_FALSE(victim.has_value());
-        ASSERT_FALSE(late.done());
+        while (!answer && !late.done()) {
+            loop.Step();
+        }
+        ASSERT_EQ(late.done(), !answer);
     }
+}
+
+// A deadline ends its lookup at its time, long before the 2 s of the resolver, and only that lookup:
+// one of the same name without a deadline gets the answer that comes later. The late answer of a name
+// whose lookups all gave up resumes nothing (ASan sees the freed frames)
+template<typename TPoller>
+void test_resolver_deadline() {
+    TLoop<TPoller> loop;
+    TFakeNameserver nameserver(0);
+    TResolver resolver(TAddress{"127.0.0.1", nameserver.Port()}, loop.Poller());
+    auto timedOut = [](auto lookup) {
+        try {
+            lookup.await_resume();
+        } catch (const std::system_error& ex) {
+            return ex.code() == std::errc::timed_out;
+        }
+        return false;
+    };
+    const auto start = TClock::now();
+    const auto deadline = start + std::chrono::milliseconds(100);
+    // Asked first, so its answer comes first
+    auto alone = THostPort("alone.test", 80).Resolve(resolver, deadline);
+    auto early = resolver.Resolve("shared.test", EDNSType::DEFAULT, deadline);
+    auto patient = resolver.Resolve("shared.test");
+    while (!alone.done() || !early.done()) {
+        loop.Step();
+    }
+    const auto elapsed = TClock::now() - start;
+    ASSERT_GE(elapsed, std::chrono::milliseconds(100));
+    ASSERT_LT(elapsed, std::chrono::seconds(1));
+    ASSERT_TRUE(timedOut(std::move(alone)));
+    ASSERT_TRUE(timedOut(std::move(early)));
+    ASSERT_FALSE(patient.done());
+    while (!patient.done()) {
+        loop.Step();
+        nameserver.Serve();
+    }
+    ASSERT_EQ(patient.await_resume().at(0).ToString(), "10.1.2.3:0");
+}
+
+// A query whose lookups have all given up may be lost: the next lookup of the name asks again
+template<typename TPoller>
+void test_resolver_asks_again() {
+    TLoop<TPoller> loop;
+    TFakeNameserver nameserver(0);
+    TResolver resolver(TAddress{"127.0.0.1", nameserver.Port()}, loop.Poller());
+    auto gaveUp = resolver.Resolve("x.test", EDNSType::DEFAULT, TClock::now() + std::chrono::milliseconds(100));
+    while (!gaveUp.done()) {
+        loop.Step();
+    }
+    nameserver.Serve(false);
+    auto again = resolver.Resolve("x.test");
+    while (!again.done()) {
+        nameserver.Serve();
+        loop.Step();
+    }
+    ASSERT_EQ(again.await_resume().size(), 1);
+}
+
+// A lookup that is not answered times out 2 s after its own start, not when an earlier lookup of
+// the name would have (#324). Its query is lost then: the next lookup asks again, also for a lookup
+// that joined that query later and still waits
+template<typename TPoller>
+void test_resolver_timeout_after_answer() {
+    TLoop<TPoller> loop;
+    TFakeNameserver nameserver(0);
+    TResolver resolver(TAddress{"127.0.0.1", nameserver.Port()}, loop.Poller());
+    auto answered = resolver.Resolve("x.test");
+    while (!answered.done()) {
+        loop.Step();
+        nameserver.Serve();
+    }
+    ASSERT_EQ(answered.await_resume().size(), 1);
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    const auto start = TClock::now();
+    auto unanswered = resolver.Resolve("x.test");
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    nameserver.Serve(false);
+    auto joined = resolver.Resolve("x.test");
+    while (!unanswered.done()) {
+        loop.Step();
+    }
+    ASSERT_GE(TClock::now() - start, std::chrono::seconds(2));
+    ASSERT_THROW(unanswered.await_resume(), std::system_error);
+    auto again = resolver.Resolve("x.test");
+    while (!again.done()) {
+        nameserver.Serve();
+        loop.Step();
+    }
+    ASSERT_EQ(again.await_resume().size(), 1);
+    ASSERT_EQ(joined.await_resume().size(), 1);
 }
 #endif
 
@@ -4769,6 +4866,9 @@ int main(int argc, char* argv[]) {
     ADD_TEST(my_unit_poller, test_accept_reset_connection);
     ADD_TEST(my_unit_poller, test_resolver_survives_refused_query);
     ADD_TEST(my_unit_poller, test_resolver_destroyed_by_waiter);
+    ADD_TEST(my_unit_poller, test_resolver_deadline);
+    ADD_TEST(my_unit_poller, test_resolver_asks_again);
+    ADD_TEST(my_unit_poller, test_resolver_timeout_after_answer);
 #ifdef HAVE_OPENSSL
     ADD_TEST(my_unit_poller, test_read_write_full_ssl);
     ADD_TEST(my_unit_poller, test_ssl_handshake_failure_resumes_waiters);
