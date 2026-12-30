@@ -214,10 +214,11 @@ private:
         int Retries = 0;
     };
 
-    void ResumeWaiters(TResolveResult&& result, const TResolveRequest& req);
+    void ResumeWaiters(TResolveResult&& result, const TResolveRequest& req, const bool& alive);
 
     std::unordered_map<TResolveRequest, TResolveResult, TResolveRequestHash> Results;
-    std::unordered_map<TResolveRequest, std::vector<std::coroutine_handle<>>, TResolveRequestHash> WaitingAddrs;
+    // Expire with the frames of the waiters, which may be destroyed while they wait
+    std::unordered_map<TResolveRequest, std::vector<std::weak_ptr<std::coroutine_handle<>>>, TResolveRequestHash> WaitingAddrs;
     std::unordered_map<uint64_t, TResolveRequest> Inflight;
 
     uint16_t Xid = 1;

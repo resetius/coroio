@@ -2,6 +2,7 @@
 #include <cassert>
 #include <coroutine>
 #include <exception>
+#include <utility>
 
 #include "print_failure.hpp"
 
@@ -119,6 +120,45 @@ struct Self {
     }
 
     std::coroutine_handle<> H;
+};
+
+/**
+ * @brief Awaitable that calls `fn(alive)` while the awaiting coroutine is suspended.
+ *
+ * For a coroutine that resumes waiters, any of which may destroy it, e.g. with the object that
+ * owns it: destroying a suspended frame is legal, destroying a running one is not. `alive` turns
+ * false once the frame is destroyed; `fn` then stops. The coroutine resumes only if it is alive.
+ */
+template<typename TFn>
+struct TSuspendedCall {
+    ~TSuspendedCall() {
+        if (Alive) {
+            *Alive = false;
+        }
+    }
+
+    bool await_ready() {
+        return false;
+    }
+
+    // noexcept: a throw would leave Alive pointing at this ended call, or resume a destroyed frame
+    bool await_suspend(std::coroutine_handle<>) noexcept {
+        // On this stack: fn may destroy the frame and this awaiter in it
+        bool alive = true;
+        Alive = &alive;
+        auto fn = std::move(Fn);
+        fn(alive);
+        if (!alive) {
+            return true;
+        }
+        Alive = nullptr;
+        return false;
+    }
+
+    void await_resume() { }
+
+    TFn Fn;
+    bool* Alive = nullptr;
 };
 /** @endcond */
 

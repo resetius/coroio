@@ -245,21 +245,26 @@ TFuture<void> TResolver::TimeoutsTask(std::function<TFuture<void>(TTime until)> 
         TTime now = TClock::now();
         while (!TimeoutsQueue.empty() && TimeoutsQueue.front().first <= now) {
             auto req = std::move(TimeoutsQueue.front().second);
-            ResumeWaiters({.Exception = std::make_exception_ptr(std::runtime_error("Timeout"))}, req);
+            co_await TSuspendedCall{[&](const bool& alive) {
+                ResumeWaiters({.Exception = std::make_exception_ptr(std::runtime_error("Timeout"))}, req, alive);
+            }};
             TimeoutsQueue.pop();
         }
         co_await timeout(now + std::chrono::milliseconds(100));
     }
 }
 
-void TResolver::ResumeWaiters(TResolveResult&& result, const TResolveRequest& req) {
+// Called from a suspended task: a waiter may destroy the waiters after it, or the resolver and its tasks
+void TResolver::ResumeWaiters(TResolveResult&& result, const TResolveRequest& req, const bool& alive) {
     auto maybeWaiting = WaitingAddrs.find(req);
     if (maybeWaiting != WaitingAddrs.end()) {
         Results[req] = std::move(result);
         auto handles = std::move(maybeWaiting->second);
         WaitingAddrs.erase(maybeWaiting);
-        for (auto h : handles) {
-            h.resume();
+        for (auto it = handles.begin(); alive && it != handles.end(); ++it) {
+            if (auto h = it->lock()) {
+                h->resume();
+            }
         }
     }
 }
@@ -293,10 +298,12 @@ TFuture<void> TResolver::ReceiverTask() {
             exception = std::current_exception();
         }
 
-        ResumeWaiters(TResolveResult {
-            .Addresses = std::move(addresses),
-            .Exception = exception
-        }, Inflight[xid]);
+        co_await TSuspendedCall{[&](const bool& alive) {
+            ResumeWaiters(TResolveResult {
+                .Addresses = std::move(addresses),
+                .Exception = exception
+            }, Inflight[xid], alive);
+        }};
     }
     co_return;
 }
@@ -308,7 +315,7 @@ void TResolver::ResumeSender() {
 }
 
 TFuture<std::vector<TAddress>> TResolver::Resolve(const std::string& hostname, EDNSType type) {
-    auto handle = co_await Self();
+    auto handle = std::make_shared<std::coroutine_handle<>>(co_await Self());
     if (type == EDNSType::DEFAULT) {
         type = DefaultType;
     }

@@ -1218,6 +1218,47 @@ void test_resolver_survives_refused_query() {
     }
     ASSERT_EQ(answered, "10.1.2.3:0");
 }
+
+// The receiver resumes the waiters of an answered lookup, the timeouts task those of a timed out one.
+// A waiter destroyed before (#227) or by an earlier waiter is not resumed, nor is one after a waiter
+// that destroys the resolver and these tasks with it (ASan sees the freed frames)
+template<typename TPoller>
+void test_resolver_destroyed_by_waiter() {
+    TLoop<TPoller> loop;
+    TFakeNameserver nameserver(0);
+    for (bool answer : {true, false}) {
+        auto resolver = std::make_unique<TResolver>(TAddress{"127.0.0.1", nameserver.Port()}, loop.Poller());
+        auto lookup = [](TResolver& resolver) -> TFuture<void> {
+            try {
+                co_await resolver.Resolve("waiter.test");
+            } catch (const std::exception&) {
+            }
+        };
+        std::optional<TFuture<void>> early{lookup(*resolver)};
+        std::optional<TFuture<void>> victim;
+        auto killer = [](TFuture<void> lookup, std::optional<TFuture<void>>& victim) -> TFuture<void> {
+            co_await lookup;
+            victim.reset();
+        }(lookup(*resolver), victim);
+        victim.emplace(lookup(*resolver));
+        auto dropper = [](TFuture<void> lookup, std::unique_ptr<TResolver>& resolver) -> TFuture<void> {
+            co_await lookup;
+            resolver.reset();
+        }(lookup(*resolver), resolver);
+        auto late = lookup(*resolver);
+        early.reset();
+        // Without answers the lookup times out
+        while (resolver) {
+            loop.Step();
+            if (answer) {
+                nameserver.Serve();
+            }
+        }
+        ASSERT_TRUE(killer.done());
+        ASSERT_FALSE(victim.has_value());
+        ASSERT_FALSE(late.done());
+    }
+}
 #endif
 
 #ifdef HAVE_OPENSSL
@@ -4727,6 +4768,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(my_unit_poller, test_any_pending_loser);
     ADD_TEST(my_unit_poller, test_accept_reset_connection);
     ADD_TEST(my_unit_poller, test_resolver_survives_refused_query);
+    ADD_TEST(my_unit_poller, test_resolver_destroyed_by_waiter);
 #ifdef HAVE_OPENSSL
     ADD_TEST(my_unit_poller, test_read_write_full_ssl);
     ADD_TEST(my_unit_poller, test_ssl_handshake_failure_resumes_waiters);
