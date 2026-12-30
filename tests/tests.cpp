@@ -1285,7 +1285,8 @@ void test_resolver_deadline() {
     const auto start = TClock::now();
     const auto deadline = start + std::chrono::milliseconds(100);
     // Asked first, so its answer comes first
-    auto alone = THostPort("alone.test", 80).Resolve(resolver, deadline);
+    THostPort hostPort("alone.test", 80);
+    auto alone = hostPort.Resolve(resolver, deadline);
     auto early = resolver.Resolve("shared.test", EDNSType::DEFAULT, deadline);
     auto patient = resolver.Resolve("shared.test");
     while (!alone.done() || !early.done()) {
@@ -1340,6 +1341,8 @@ void test_resolver_timeout_after_answer() {
     std::this_thread::sleep_for(std::chrono::seconds(1));
     const auto start = TClock::now();
     auto unanswered = resolver.Resolve("x.test");
+    // TUring sends the query when it polls
+    loop.Step();
     std::this_thread::sleep_for(std::chrono::seconds(1));
     nameserver.Serve(false);
     auto joined = resolver.Resolve("x.test");
