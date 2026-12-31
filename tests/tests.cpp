@@ -4543,6 +4543,54 @@ void test_accept_reset_connection() {
     ASSERT_EQ(accepted, 1);
 }
 
+template<typename TSocket>
+TFuture<void> WriteUntilBrokenPipe(TSocket& listener, int* brokenPipes) {
+    auto socket = (co_await listener.Accept()).value();
+    char buf[1024] = {};
+    while (true) {
+        try {
+            co_await socket.WriteSome(buf, sizeof(buf));
+        } catch (const std::system_error& ex) {
+            // A reset may fail a write first; EPIPE, the error that raises SIGPIPE, follows it.
+            if (ex.code().value() != ECONNRESET) {
+                *brokenPipes += ex.code().value() == EPIPE;
+                co_return;
+            }
+        }
+    }
+}
+
+// A write to a socket whose peer is gone fails with EPIPE, also where SIGPIPE has the default action.
+template<typename TPoller>
+void test_write_to_closed_peer_without_sigpipe() {
+    using TSocket = typename TPoller::TSocket;
+    TLoop<TPoller> loop;
+    TAddress address{"127.0.0.1", GetFreePort()};
+    TSocket listener(loop.Poller(), address.Domain());
+    listener.Bind(address);
+    listener.Listen();
+    auto [addr, len] = address.RawAddr();
+    int peer = socket(address.Domain(), SOCK_STREAM, 0);
+    ASSERT_EQ(connect(peer, addr, len), 0);
+    close(peer);
+
+    auto previous = signal(SIGPIPE, SIG_DFL);
+    int brokenPipes = 0;
+    auto writer = WriteUntilBrokenPipe(listener, &brokenPipes);
+    const auto deadline = TClock::now() + std::chrono::seconds(5);
+    while (!writer.done() && TClock::now() < deadline) {
+        loop.Step();
+    }
+    signal(SIGPIPE, previous);
+    ASSERT_TRUE(writer.done());
+    try {
+        writer.await_resume();
+    } catch (const std::exception& ex) {
+        FAIL() << ex.what();
+    }
+    ASSERT_EQ(brokenPipes, 1);
+}
+
 struct TShortRequest {
     const char* Kind = "";
     const char* Stage = "";
@@ -4867,6 +4915,7 @@ int main(int argc, char* argv[]) {
     ADD_TEST(my_unit_poller, test_all_simultaneous);
     ADD_TEST(my_unit_poller, test_any_pending_loser);
     ADD_TEST(my_unit_poller, test_accept_reset_connection);
+    ADD_TEST(my_unit_poller, test_write_to_closed_peer_without_sigpipe);
     ADD_TEST(my_unit_poller, test_resolver_survives_refused_query);
     ADD_TEST(my_unit_poller, test_resolver_destroyed_by_waiter);
     ADD_TEST(my_unit_poller, test_resolver_deadline);

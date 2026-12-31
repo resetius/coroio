@@ -381,7 +381,12 @@ public:
     }
 
     static auto write(int fd, const void* buf, size_t count) {
+#ifdef _WIN32
         return ::send(fd, static_cast<const char*>(buf), count, 0);
+#else
+        // EPIPE, not SIGPIPE: the process may keep the default action for its pipes
+        return ::send(fd, static_cast<const char*>(buf), count, MSG_NOSIGNAL);
+#endif
     }
 
     static auto close(int fd) {

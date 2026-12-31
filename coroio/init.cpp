@@ -24,6 +24,8 @@ LPFN_GETACCEPTEXSOCKADDRS GetAcceptExSockaddrs;
 
 TInitializer::TInitializer() {
 #ifndef _WIN32
+    // Sockets do not depend on this: they send with MSG_NOSIGNAL. A consumer that wants
+    // the default SIGPIPE on its own descriptors may restore SIG_DFL after construction.
     signal(SIGPIPE, SIG_IGN);
 #else
     WSADATA wsaData;
