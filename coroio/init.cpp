@@ -24,6 +24,7 @@ LPFN_GETACCEPTEXSOCKADDRS GetAcceptExSockaddrs;
 
 TInitializer::TInitializer() {
 #ifndef _WIN32
+    // For pipes and files: coroio sockets send with MSG_NOSIGNAL
     signal(SIGPIPE, SIG_IGN);
 #else
     WSADATA wsaData;

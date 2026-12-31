@@ -64,7 +64,8 @@ void TUring::Recv(int fd, void* buf, int size, TOperation& op) {
 
 void TUring::Send(int fd, const void* buf, int size, TOperation& op) {
     struct io_uring_sqe *sqe = GetSqe(op, fd);
-    io_uring_prep_send(sqe, fd, buf, size, 0);
+    // Kernels before 5.13 raise SIGPIPE from an io_uring send without it
+    io_uring_prep_send(sqe, fd, buf, size, MSG_NOSIGNAL);
     SetData(sqe, op);
 }
 
