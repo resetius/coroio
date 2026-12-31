@@ -24,7 +24,8 @@ LPFN_GETACCEPTEXSOCKADDRS GetAcceptExSockaddrs;
 
 TInitializer::TInitializer() {
 #ifndef _WIN32
-    // For pipes and files: coroio sockets send with MSG_NOSIGNAL
+    // Sockets do not depend on this: they send with MSG_NOSIGNAL. A consumer that wants
+    // the default SIGPIPE on its own descriptors may restore SIG_DFL after construction.
     signal(SIGPIPE, SIG_IGN);
 #else
     WSADATA wsaData;
